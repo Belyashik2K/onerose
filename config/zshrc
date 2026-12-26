@@ -1,4 +1,4 @@
-# Cross-platform Zsh configuration for monorose (macOS & Linux)
+# Cross-platform Zsh configuration for onerose (macOS & Linux)
 
 [[ -o interactive ]] || return
 
@@ -16,53 +16,58 @@ if [[ -d "${HOME}/.local/bin" ]] && (( ! ${path[(Ie)${HOME}/.local/bin]} )); the
     path=("${HOME}/.local/bin" $path)
 fi
 
-# Resolve Starship config (user-level takes precedence over system-wide)
+# A new shell can inherit the previous installer's path from its parent.
+_or_config="${XDG_CONFIG_HOME:-$HOME/.config}"
+if [[ "${STARSHIP_CONFIG:-}" == "$_or_config/monorose/starship.toml" && -r "$_or_config/onerose/starship.toml" ]]; then
+    export STARSHIP_CONFIG="$_or_config/onerose/starship.toml"
+fi
 if [[ -z "${STARSHIP_CONFIG:-}" ]]; then
-    for _mr_cfg in \
-        "${XDG_CONFIG_HOME:-$HOME/.config}/monorose/starship.toml" \
-        "${XDG_CONFIG_HOME:-$HOME/.config}/starship.toml" \
+    for _or_cfg in \
+        "$_or_config/onerose/starship.toml" \
+        "$_or_config/starship.toml" \
         /etc/starship.toml; do
-        if [[ -r "$_mr_cfg" ]]; then
-            export STARSHIP_CONFIG="$_mr_cfg"
+        if [[ -r "$_or_cfg" ]]; then
+            export STARSHIP_CONFIG="$_or_cfg"
             break
         fi
     done
-    unset _mr_cfg
+    unset _or_cfg
 fi
 
-# Resolve monorose-banner path
-_monorose_banner=""
-for _mr_bin in \
-    "${XDG_CONFIG_HOME:-$HOME/.config}/monorose/bin/monorose-banner" \
-    "${HOME}/.local/bin/monorose-banner" \
-    /usr/local/bin/monorose-banner \
-    /opt/homebrew/bin/monorose-banner; do
-    if [[ -x "$_mr_bin" ]]; then
-        _monorose_banner="$_mr_bin"
+# Resolve onerose-banner path
+_onerose_banner=""
+for _or_bin in \
+    "$_or_config/onerose/bin/onerose-banner" \
+    "${HOME}/.local/bin/onerose-banner" \
+    /usr/local/bin/onerose-banner \
+    /opt/homebrew/bin/onerose-banner; do
+    if [[ -x "$_or_bin" ]]; then
+        _onerose_banner="$_or_bin"
         break
     fi
 done
-if [[ -z "$_monorose_banner" ]] && command -v monorose-banner >/dev/null 2>&1; then
-    _monorose_banner="$(command -v monorose-banner)"
+if [[ -z "$_onerose_banner" ]] && command -v onerose-banner >/dev/null 2>&1; then
+    _onerose_banner="$(command -v onerose-banner)"
 fi
-unset _mr_bin
+unset _or_bin _or_config
 
-# Precedence: MONOROSE_MARK env > ~/.config/monorose/mark > /etc/monorose-mark > OS icon > rodent fallback
-_MONOROSE_DEFAULT_BADGE=""
-if [[ -n "$_monorose_banner" ]]; then
-    _MONOROSE_DEFAULT_BADGE="$(MONOROSE_MARK= "$_monorose_banner" --badge 2>/dev/null || true)"
+# Cache the file / OS badge independently of both environment overrides.
+_ONEROSE_DEFAULT_BADGE=""
+if [[ -n "$_onerose_banner" ]]; then
+    _ONEROSE_DEFAULT_BADGE="$(ONEROSE_MARK= "$_onerose_banner" --badge 2>/dev/null || true)"
 fi
-: "${_MONOROSE_DEFAULT_BADGE:=󱌧}"
+: "${_ONEROSE_DEFAULT_BADGE:=󱌧}"
 
-_monorose_sync_badge() {
-    local _mr_mark="${MONOROSE_MARK:-}"
-    _mr_mark="${_mr_mark#"${_mr_mark%%[![:space:]]*}"}"
-    _mr_mark="${_mr_mark%"${_mr_mark##*[![:space:]]}"}"
-    export MONOROSE_BADGE="${_mr_mark:-$_MONOROSE_DEFAULT_BADGE}"
+_onerose_sync_badge() {
+    local mark="${ONEROSE_MARK-${MONOROSE_MARK:-}}"
+    mark="${mark#"${mark%%[![:space:]]*}"}"
+    mark="${mark%"${mark##*[![:space:]]}"}"
+    export ONEROSE_BADGE="${mark:-$_ONEROSE_DEFAULT_BADGE}"
+    export MONOROSE_BADGE="$ONEROSE_BADGE"
 }
 autoload -Uz add-zsh-hook
-add-zsh-hook precmd _monorose_sync_badge
-_monorose_sync_badge
+add-zsh-hook precmd _onerose_sync_badge
+_onerose_sync_badge
 
 # History
 HISTFILE="${HOME}/.zsh_history"
@@ -142,8 +147,8 @@ fi
 if ! command -v fd >/dev/null 2>&1 && command -v fdfind >/dev/null 2>&1; then
     alias fd='fdfind'
 fi
-if [[ -n "$_monorose_banner" ]]; then
-    alias ff="$_monorose_banner"
+if [[ -n "$_onerose_banner" ]]; then
+    alias ff="${(q)_onerose_banner}"
 fi
 if command -v duf >/dev/null 2>&1; then
     alias df='duf --hide special'
@@ -173,34 +178,36 @@ if command -v starship >/dev/null 2>&1; then
 fi
 
 # Plugins across macOS (Homebrew), Arch, and Debian/Ubuntu (syntax-highlighting MUST stay last)
-for _mr_plugin in \
+for _or_plugin in \
     /opt/homebrew/share/zsh-autosuggestions/zsh-autosuggestions.zsh \
     /usr/local/share/zsh-autosuggestions/zsh-autosuggestions.zsh \
     /usr/share/zsh/plugins/zsh-autosuggestions/zsh-autosuggestions.zsh \
     /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh; do
-    if [[ -r "$_mr_plugin" ]]; then
+    if [[ -r "$_or_plugin" ]]; then
         ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE='fg=#5e5b55'
-        source "$_mr_plugin"
+        source "$_or_plugin"
         break
     fi
 done
 
-for _mr_plugin in \
+for _or_plugin in \
     /opt/homebrew/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh \
     /usr/local/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh \
     /usr/share/zsh/plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh \
     /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh; do
-    if [[ -r "$_mr_plugin" ]]; then
-        source "$_mr_plugin"
+    if [[ -r "$_or_plugin" ]]; then
+        source "$_or_plugin"
         break
     fi
 done
-unset _mr_plugin
+unset _or_plugin
 
-# Minimal banner once on fresh SSH login shell (or when MONOROSE_BANNER=always)
-if [[ -t 1 && -z "${MONOROSE_BANNER_SHOWN:-}" && "${MONOROSE_BANNER:-auto}" != "never" && -n "$_monorose_banner" ]]; then
-    if [[ "${MONOROSE_BANNER:-auto}" == "always" || ( -o login && -n "${SSH_CONNECTION:-}" ) ]]; then
-        export MONOROSE_BANNER_SHOWN=1
-        "$_monorose_banner"
+# Share the once-per-login flag with shells still running monorose.
+_or_mode="${ONEROSE_BANNER-${MONOROSE_BANNER:-auto}}"
+if [[ -t 1 && -z "${ONEROSE_BANNER_SHOWN-${MONOROSE_BANNER_SHOWN:-}}" && -n "$_onerose_banner" ]]; then
+    if [[ "$_or_mode" == always || ( "$_or_mode" != never && -o login && -n "${SSH_CONNECTION:-}" ) ]]; then
+        export ONEROSE_BANNER_SHOWN=1 MONOROSE_BANNER_SHOWN=1
+        "$_onerose_banner"
     fi
 fi
+unset _or_mode

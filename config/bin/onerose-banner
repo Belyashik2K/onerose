@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# monorose-banner · Cross-platform (macOS & Linux) compact status banner
+# onerose-banner · Cross-platform (macOS & Linux) compact status banner
 # Compatible with Bash 3.2+ (default /bin/bash on macOS) and GNU Bash 5+.
 
 A=$'\033[38;2;245;132;154m'
@@ -94,18 +94,18 @@ detect_os_icon() {
 
 detect_badge() {
     local val=""
-    if [[ -n "${MONOROSE_MARK:-}" ]]; then
-        val="$(trim_str "$MONOROSE_MARK")"
-        if [[ -n "$val" ]]; then
-            printf '%s' "$val"
-            return
-        fi
-    fi
-    if val="$(read_mark_file "${XDG_CONFIG_HOME:-$HOME/.config}/monorose/mark")"; then
+    val="$(trim_str "${ONEROSE_MARK-${MONOROSE_MARK:-}}")"
+    if [[ -n "$val" ]]; then
         printf '%s' "$val"
         return
     fi
-    if val="$(read_mark_file /etc/monorose-mark)"; then
+    # A system upgrade cannot migrate individual users' files.
+    local config="${XDG_CONFIG_HOME:-$HOME/.config}"
+    if val="$(read_mark_file "$config/onerose/mark")" || val="$(read_mark_file "$config/monorose/mark")"; then
+        printf '%s' "$val"
+        return
+    fi
+    if val="$(read_mark_file /etc/onerose-mark)" || val="$(read_mark_file /etc/monorose-mark)"; then
         printf '%s' "$val"
         return
     fi

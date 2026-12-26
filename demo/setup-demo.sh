@@ -66,7 +66,7 @@ EOF
 cd ~/projects/demo-app
 git init -q -b main
 git config user.name "Demo Owner"
-git config user.email "demo@monorose.local"
+git config user.email "demo@onerose.local"
 
 cat > compose.yaml << "EOF"
 services:
@@ -104,7 +104,7 @@ app = FastAPI(title="Demo API")
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "host": "monorose-demo"}
+    return {"status": "ok", "host": "onerose-demo"}
 EOF
 
 cat > Taskfile.yml << "EOF"

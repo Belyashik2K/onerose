@@ -25,13 +25,13 @@ jobs:
       - name: Check shell syntax
         run: |
           bash -n install.sh
-          bash -n config/bin/monorose-banner
+          bash -n config/bin/onerose-banner
           bash -n demo/setup-demo.sh
           bash -n tests/test-install.sh
           zsh -n config/zshrc
 
       - name: Run shellcheck
-        run: shellcheck -S warning install.sh config/bin/monorose-banner demo/setup-demo.sh tests/test-install.sh
+        run: shellcheck -S warning install.sh config/bin/onerose-banner demo/setup-demo.sh tests/test-install.sh
 
       - name: Validate TOML config
         run: python3 -c "import tomllib; tomllib.load(open('config/starship.toml', 'rb'))"

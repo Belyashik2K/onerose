@@ -1,25 +1,25 @@
 <div align="center">
 
-# monorose
+# onerose
 
 **Warm-monochrome terminal environment with a single pastel-rose accent (`#f5849a`) for macOS and Linux.**
 
-[![CI](https://github.com/Belyashik2K/monorose/actions/workflows/ci.yml/badge.svg)](https://github.com/Belyashik2K/monorose/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Belyashik2K/monorose?label=release&labelColor=171716&color=f5849a)](https://github.com/Belyashik2K/monorose/releases/latest)
+[![CI](https://github.com/Belyashik2K/onerose/actions/workflows/ci.yml/badge.svg)](https://github.com/Belyashik2K/onerose/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Belyashik2K/onerose?label=release&labelColor=171716&color=f5849a)](https://github.com/Belyashik2K/onerose/releases/latest)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20WSL2-222220?labelColor=171716&color=a8a8a2)
 ![Shell](https://img.shields.io/badge/shell-Zsh%20%2B%20Starship-222220?labelColor=171716&color=a8a8a2)
 [![License: MIT](https://img.shields.io/badge/license-MIT-222220?labelColor=171716&color=a8a8a2)](LICENSE)
 
 <br />
 
-<img src="assets/preview.gif" alt="monorose terminal preview" width="880" />
+<img src="assets/preview.gif" alt="onerose terminal preview" width="880" />
 
 </div>
 
 ## Highlights
 
 - **90% warm monochrome + 10% single accent:** charcoal surfaces (`#0e0e0e`), warm off-white text (`#f2f2ee`), and one pastel-rose accent (`#f5849a`) — no RGB rainbow and no fragile Powerline rounded caps.
-- **Automatic OS icons:** detects macOS, Debian, Ubuntu, Arch, Fedora, Alpine, NixOS, FreeBSD, OpenBSD, and more out of the box, with a `nf-md-rodent` fallback and instant override via `MONOROSE_MARK`.
+- **Automatic OS icons:** detects macOS, Debian, Ubuntu, Arch, Fedora, Alpine, NixOS, FreeBSD, OpenBSD, and more out of the box, with a `nf-md-rodent` fallback and instant override via `ONEROSE_MARK`.
 - **Two install modes, one config:** `--user` (default on macOS and non-root Linux, preserves your existing `~/.zshrc` and `~/.gitconfig`) and `--system` (all users on Linux servers, including `root`, plus `--offline` for rootfs / image builds).
 - **Offline by design:** zero network calls after installation — no Oh My Zsh, no plugin managers downloading code on shell startup.
 - **SSH status banner:** colored Braille rose (`24×9`) with memory/disk progress bars, load, IP, previous `last` login, Docker counts, and system alerts (`reboot required`, failed systemd units). Shown automatically on SSH login only (silences default MOTD via `~/.hushlogin`), and anytime manually via `ff`.
@@ -31,24 +31,24 @@
 ### macOS (Homebrew, user-level)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Belyashik2K/monorose/main/install.sh | bash -s -- --user
+curl -fsSL https://raw.githubusercontent.com/Belyashik2K/onerose/main/install.sh | bash -s -- --user
 ```
 
 ### Linux (Debian 12–13, Ubuntu 22.04–26.04, Arch Linux, WSL2)
 
 ```sh
 # System-wide for all users (including root)
-curl -fsSL https://raw.githubusercontent.com/Belyashik2K/monorose/main/install.sh | sudo bash -s -- --system
+curl -fsSL https://raw.githubusercontent.com/Belyashik2K/onerose/main/install.sh | sudo bash -s -- --system
 
 # User-level only (no system-wide shell/gitconfig changes)
-curl -fsSL https://raw.githubusercontent.com/Belyashik2K/monorose/main/install.sh | bash -s -- --user
+curl -fsSL https://raw.githubusercontent.com/Belyashik2K/onerose/main/install.sh | bash -s -- --user
 ```
 
 ### From a local clone (including offline mode)
 
 ```sh
-git clone https://github.com/Belyashik2K/monorose.git
-cd monorose
+git clone https://github.com/Belyashik2K/onerose.git
+cd onerose
 
 ./install.sh --user                   # macOS or Linux user-level
 sudo ./install.sh --system            # Linux system-wide
@@ -59,20 +59,27 @@ sudo ./install.sh --system --offline  # copy configs only, no network / package 
 
 | Flag | Description |
 | --- | --- |
-| `--user` | Install into `~/.config/monorose/` and `~/.local/bin/`, hook `~/.zshrc` and `~/.gitconfig` (with timestamped backups). |
-| `--system` | Install system-wide on Linux (`/etc/zsh/zshrc`, `/etc/starship.toml`, `/etc/monorose/gitconfig`, `/usr/local/bin/monorose-banner`, `/etc/skel/`). |
+| `--user` | Install into `~/.config/onerose/` and `~/.local/bin/`, hook `~/.zshrc` and `~/.gitconfig` (with timestamped backups). |
+| `--system` | Install system-wide on Linux (`/etc/zsh/zshrc`, `/etc/starship.toml`, `/etc/onerose/gitconfig`, `/usr/local/bin/onerose-banner`, `/etc/skel/`). |
 | `--offline` | Copy configs only from local `config/` without touching the network or package managers (implies `--no-packages` and `--no-chsh`). |
 | `--no-packages` | Skip `brew` / `apt` / `pacman` package installation. |
-| `--mark <value>` | Set a persistent host badge override (`~/.config/monorose/mark` or `/etc/monorose-mark`). |
+| `--mark <value>` | Set a persistent host badge override (`~/.config/onerose/mark` or `/etc/onerose-mark`). |
 | `--keep-motd` | Do not create `~/.hushlogin` (keep the default system MOTD). |
 | `--no-chsh` | Do not change the login shell to `zsh`. |
 | `--dry-run` | Print planned actions without modifying files. |
 
-To re-apply updated configs later without reinstalling packages:
+### Updating or upgrading from monorose
+
+From an updated checkout, run the installer in the same mode you used before. Add `--dry-run` to preview changes. The offline commands leave packages and login shells alone.
 
 ```sh
-./install.sh --user --offline        # or: sudo ./install.sh --system --offline
+./install.sh --user --offline          # Current user (macOS or Linux)
+sudo ./install.sh --system --offline   # System-wide (Linux)
 ```
+
+The installer backs up changed startup files as `*.onerose.bak.<timestamp>`, replaces the standard Zsh and Git entries, and copies the old host mark if you have no new one. It leaves the old config directory in place. If you edited the managed block in `~/.zshrc`, move your custom lines outside the block before upgrading.
+
+Open a new Zsh session and run `ff`. On upgraded machines, `monorose-banner` still works. Existing `MONOROSE_MARK` and `MONOROSE_BANNER` settings apply until you set their `ONEROSE_*` equivalents. A system update leaves personal startup files alone; run the user update for accounts with a separate user installation.
 
 ## Supported Systems
 
@@ -98,31 +105,31 @@ To re-apply updated configs later without reinstalling packages:
 | `zoxide` | `z <dir>` | Smart directory jumper. |
 | `git-delta` | `gd`, `gs`, `gl` | Clean dark syntax-highlighted Git diffs (only linked when `delta` is installed). |
 | `duf` / `btop` | `df`, `btop` | Disk usage overview and system monitor. |
-| `monorose-banner` | `ff` | Colored Braille rose + system/memory/disk/net/last/docker/alerts banner (collapses cleanly below 100 columns). |
+| `onerose-banner` | `ff` | Colored Braille rose + system/memory/disk/net/last/docker/alerts banner (collapses cleanly below 100 columns). |
 | `zsh-autosuggestions` & `zsh-syntax-highlighting` | automatic | Muted inline suggestions (`#5e5b55`) and calm command highlighting. |
 
 ## Customization
 
 ### Host badge override
 
-Precedence: `MONOROSE_MARK` env var > `~/.config/monorose/mark` > `/etc/monorose-mark` > automatic OS icon > `nf-md-rodent` fallback.
+Precedence: `ONEROSE_MARK` env var > `~/.config/onerose/mark` > `/etc/onerose-mark` > automatic OS icon > `nf-md-rodent` fallback. At each level, the old `monorose` name still works as a fallback.
 
 ```sh
 # Temporary override in the current session (updates prompt immediately)
-export MONOROSE_MARK="prod"
-unset MONOROSE_MARK
+export ONEROSE_MARK="prod"
+unset ONEROSE_MARK
 
 # Persistent override
-printf 'prod\n' > ~/.config/monorose/mark     # user-level
-echo prod | sudo tee /etc/monorose-mark       # system-wide
+printf 'prod\n' > ~/.config/onerose/mark     # user-level
+echo prod | sudo tee /etc/onerose-mark       # system-wide
 ```
 
 ### Banner visibility
 
 ```sh
-export MONOROSE_BANNER=auto    # default: once on fresh SSH login shells
-export MONOROSE_BANNER=always  # show once on every fresh local terminal too
-export MONOROSE_BANNER=never   # disable automatic banner (manual `ff` still works)
+export ONEROSE_BANNER=auto    # default: once on fresh SSH login shells
+export ONEROSE_BANNER=always  # show once on every fresh local terminal too
+export ONEROSE_BANNER=never   # disable automatic banner (manual `ff` still works)
 ```
 
 ### Color palette
@@ -170,7 +177,7 @@ Optional [Task](https://taskfile.dev/) shortcuts are available in `Taskfile.yml`
 ## Repository structure
 
 - `install.sh` — cross-platform installer for macOS and Linux (`--user`, `--system`, `--offline`, SHA-256 verification)
-- `config/` — unified terminal configuration (`starship.toml`, `zshrc`, `gitconfig`, `bin/monorose-banner`)
+- `config/` — unified terminal configuration (`starship.toml`, `zshrc`, `gitconfig`, `bin/onerose-banner`)
 - `demo/` — multi-distro Docker sandbox (`Dockerfile`, `compose.yaml`, `setup-demo.sh`) and reproducible `preview.tape`
 - `tests/` — automated local and multi-distro Docker test suite (`test-install.sh`)
 - `.github/workflows/ci.yml` — parallel GitHub Actions CI (`shellcheck`, syntax/TOML checks, 6 Linux distros + macOS)

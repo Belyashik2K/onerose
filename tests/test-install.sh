@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Automated test suite for monorose install.sh:
+# Automated test suite for onerose install.sh:
 # - Local macOS / host isolated HOME tests (--user, --offline, --dry-run, --keep-motd, idempotency)
 # - Docker matrix across Debian 12-13, Ubuntu 22.04-26.04, and Arch Linux
 
@@ -25,6 +25,59 @@ assert_eq() {
     fi
 }
 
+test_user_upgrade() {
+    local home="$1" config="$1/custom config" bin="$1/.local/bin"
+    local install=(env HOME="$home" XDG_CONFIG_HOME="$config" bash "$REPO_ROOT/install.sh" --user --offline)
+    mkdir -p "$config/monorose" "$bin"
+    printf 'server\n' > "$config/monorose/mark"
+    printf '# monorose-banner · Cross-platform (macOS & Linux) compact status banner\n' > "$bin/monorose-banner"
+    cat > "$home/.zshrc" <<'EOF'
+export EXISTING_VAR=1
+# >>> monorose >>>
+[ -r "${XDG_CONFIG_HOME:-$HOME/.config}/monorose/zshrc" ] && source "${XDG_CONFIG_HOME:-$HOME/.config}/monorose/zshrc"
+# <<< monorose <<<
+export AFTER_HOOK=1
+EOF
+    printf '[include]\n    path = %s/monorose/gitconfig\n[user]\n    name = Test User\n' "$config" > "$home/.gitconfig"
+    cp "$home/.zshrc" "$home/original-zshrc"
+    cp "$home/.gitconfig" "$home/original-gitconfig"
+    "${install[@]}" --dry-run >/dev/null
+    git diff --no-index --quiet "$home/original-zshrc" "$home/.zshrc"
+    git diff --no-index --quiet "$home/original-gitconfig" "$home/.gitconfig"
+    [[ ! -e "$config/onerose" && ! -L "$bin/monorose-banner" ]] || fail "dry-run changed old install"
+
+    "${install[@]}" >/dev/null
+    "${install[@]}" >/dev/null
+    git diff --no-index --quiet "$home/original-zshrc" "$home"/.zshrc.onerose.bak.*
+    git diff --no-index --quiet "$home/original-gitconfig" "$home"/.gitconfig.onerose.bak.*
+    assert_eq "$(grep -Fc 'source ' "$home/.zshrc")" 1 "single source after upgrade"
+    assert_eq "$(git config --file "$home/.gitconfig" --get-all include.path)" "$config/onerose/gitconfig" "upgraded include"
+    assert_eq "$(git config --file "$home/.gitconfig" user.name)" "Test User" "preserved Git identity"
+    assert_eq "$(cat "$config/onerose/mark")" server "migrated host mark"
+    [[ -L "$bin/monorose-banner" ]] || fail "missing compatibility link"
+    HOME="$home" ZDOTDIR="$home" XDG_CONFIG_HOME="$config" MONOROSE_MARK=legacy \
+        STARSHIP_CONFIG="$config/monorose/starship.toml" zsh -i +o zle -c '
+        [[ $EXISTING_VAR == 1 && $AFTER_HOOK == 1 && $STARSHIP_CONFIG == "$XDG_CONFIG_HOME/onerose/starship.toml" ]] || exit 1
+        [[ $ONEROSE_BADGE == legacy && $(ff --badge) == legacy ]] || exit 1
+        export ONEROSE_MARK=preferred
+        _onerose_sync_badge
+        [[ $MONOROSE_BADGE == preferred && $(monorose-banner --badge) == preferred ]] || exit 1
+        unset ONEROSE_MARK MONOROSE_MARK
+        _onerose_sync_badge
+        [[ $ONEROSE_BADGE == server && $(ff --badge) == server ]]
+    '
+    "${install[@]}" --mark replacement >/dev/null
+    "${install[@]}" >/dev/null
+    assert_eq "$(cat "$config/onerose/mark")" replacement "new mark wins on reinstall"
+    pass "monorose upgrade preserves settings, backups, banner command and legacy overrides"
+
+    printf '# >>> monorose >>>\nexport CUSTOM=1\n# <<< monorose <<<\n' > "$home/.zshrc"
+    if "${install[@]}" --mark changed >/dev/null 2>&1; then fail "accepted an edited Zsh hook"; fi
+    grep -Fxq 'export CUSTOM=1' "$home/.zshrc" || fail "edited hook was overwritten"
+    assert_eq "$(cat "$config/onerose/mark")" replacement "refused upgrade changed mark"
+    pass "edited theme blocks stop the upgrade before writing"
+}
+
 run_local_user_tests() {
     printf '\n=== Local isolated HOME tests (%s) ===\n' "$(uname -s)"
     bash -n "${REPO_ROOT}/install.sh"
@@ -40,42 +93,50 @@ run_local_user_tests() {
 
     # 1. --dry-run makes no modifications
     HOME="$tmp_home" XDG_CONFIG_HOME="" bash "${REPO_ROOT}/install.sh" --user --offline --dry-run --mark testmark >/dev/null
-    [[ ! -d "${tmp_home}/.config/monorose" ]] || fail "dry-run should not create ~/.config/monorose"
+    [[ ! -d "${tmp_home}/.config/onerose" ]] || fail "dry-run should not create ~/.config/onerose"
     [[ ! -e "${tmp_home}/.hushlogin" ]] || fail "dry-run should not create ~/.hushlogin"
     pass "dry-run makes no filesystem changes"
 
     # 2. First --user --offline install with --mark
     HOME="$tmp_home" XDG_CONFIG_HOME="" bash "${REPO_ROOT}/install.sh" --user --offline --mark local-dev >/dev/null
-    [[ -f "${tmp_home}/.config/monorose/zshrc" ]] || fail "missing user zshrc"
-    [[ -f "${tmp_home}/.config/monorose/starship.toml" ]] || fail "missing user starship.toml"
-    [[ -f "${tmp_home}/.config/monorose/gitconfig" ]] || fail "missing user gitconfig"
-    [[ -x "${tmp_home}/.local/bin/monorose-banner" ]] || fail "missing executable monorose-banner"
+    [[ -f "${tmp_home}/.config/onerose/zshrc" ]] || fail "missing user zshrc"
+    [[ -f "${tmp_home}/.config/onerose/starship.toml" ]] || fail "missing user starship.toml"
+    [[ -f "${tmp_home}/.config/onerose/gitconfig" ]] || fail "missing user gitconfig"
+    [[ -x "${tmp_home}/.local/bin/onerose-banner" ]] || fail "missing executable onerose-banner"
     [[ -f "${tmp_home}/.hushlogin" ]] || fail "missing ~/.hushlogin"
-    assert_eq "$(cat "${tmp_home}/.config/monorose/mark")" "local-dev" "mark file content"
+    assert_eq "$(cat "${tmp_home}/.config/onerose/mark")" "local-dev" "mark file content"
     grep -Fq 'export EXISTING_VAR=1' "${tmp_home}/.zshrc" || fail "existing .zshrc content lost"
     grep -Fq 'name = Test User' "${tmp_home}/.gitconfig" || fail "existing .gitconfig content lost"
-    ls "${tmp_home}"/.zshrc.monorose.bak.* >/dev/null 2>&1 || fail "missing .zshrc backup"
-    ls "${tmp_home}"/.gitconfig.monorose.bak.* >/dev/null 2>&1 || fail "missing .gitconfig backup"
+    ls "${tmp_home}"/.zshrc.onerose.bak.* >/dev/null 2>&1 || fail "missing .zshrc backup"
+    ls "${tmp_home}"/.gitconfig.onerose.bak.* >/dev/null 2>&1 || fail "missing .gitconfig backup"
     pass "user offline install preserves existing files, creates backups, mark, and .hushlogin"
 
     # 3. Idempotency on second run
     local bak_before bak_after hook_cnt inc_cnt
-    bak_before="$(ls -1 "${tmp_home}"/.*.monorose.bak.* | wc -l | tr -d ' ')"
+    bak_before="$(ls -1 "${tmp_home}"/.*.onerose.bak.* | wc -l | tr -d ' ')"
     HOME="$tmp_home" XDG_CONFIG_HOME="" bash "${REPO_ROOT}/install.sh" --user --offline --mark local-dev >/dev/null
-    bak_after="$(ls -1 "${tmp_home}"/.*.monorose.bak.* | wc -l | tr -d ' ')"
-    hook_cnt="$(grep -Fc '# >>> monorose >>>' "${tmp_home}/.zshrc")"
+    bak_after="$(ls -1 "${tmp_home}"/.*.onerose.bak.* | wc -l | tr -d ' ')"
+    hook_cnt="$(grep -Fc '# >>> onerose >>>' "${tmp_home}/.zshrc")"
     # shellcheck disable=SC2088
-    inc_cnt="$(grep -Fc '~/.config/monorose/gitconfig' "${tmp_home}/.gitconfig")"
+    inc_cnt="$(grep -Fc '~/.config/onerose/gitconfig' "${tmp_home}/.gitconfig")"
     assert_eq "$bak_after" "$bak_before" "no extra backups on rerun"
-    assert_eq "$hook_cnt" "1" "single monorose hook in .zshrc"
+    assert_eq "$hook_cnt" "1" "single onerose hook in .zshrc"
     assert_eq "$inc_cnt" "1" "single include in .gitconfig"
     pass "user install is idempotent on repeat run"
 
-    # 4. Zsh loads cleanly in isolated HOME
+    # 4. This shell has no interactive terminal for line editing.
     local badge_out
-    badge_out="$(HOME="$tmp_home" ZDOTDIR="$tmp_home" XDG_CONFIG_HOME="" zsh -i -c 'print -rn -- "$MONOROSE_BADGE"')"
+    badge_out="$(HOME="$tmp_home" ZDOTDIR="$tmp_home" XDG_CONFIG_HOME="" zsh -i +o zle -c 'print -rn -- "$ONEROSE_BADGE"')"
     assert_eq "$badge_out" "local-dev" "zsh loaded custom mark from user config"
-    pass "isolated zsh loads user-installed monorose config cleanly"
+    pass "isolated zsh loads user-installed onerose config cleanly"
+    test_user_upgrade "$tmp_home/upgrade"
+
+    # Explicit XDG_CONFIG_HOME and the implicit default can point to the same directory.
+    printf '[include]\n    path = ~/.config/monorose/gitconfig\n' > "$tmp_home/.gitconfig"
+    HOME="$tmp_home" XDG_CONFIG_HOME="$tmp_home/.config" bash "$REPO_ROOT/install.sh" --user --offline >/dev/null
+    assert_eq "$(git config --file "$tmp_home/.gitconfig" --get-all include.path)" \
+        "$tmp_home/.config/onerose/gitconfig" "single Git include with explicit XDG_CONFIG_HOME"
+    pass "upgrades the default Git include when XDG_CONFIG_HOME becomes explicit"
 
     # 5. --keep-motd skips .hushlogin
     local tmp_home2
@@ -87,7 +148,7 @@ run_local_user_tests() {
 
     # 6. Banner detects narrow vs wide PTY width even when COLUMNS is unset
     if command -v python3 >/dev/null 2>&1; then
-        python3 - "${REPO_ROOT}/config/bin/monorose-banner" <<'PY'
+        python3 - "${REPO_ROOT}/config/bin/onerose-banner" <<'PY'
 import fcntl, os, pty, struct, subprocess, sys, termios
 
 banner = sys.argv[1]
@@ -118,7 +179,7 @@ assert "⡠⢲⠇" not in narrow and "│" in narrow, f"expected compact banner 
 wide = run_in_pty(120)
 assert "⡠⢲⠇" in wide and "│" not in wide, f"expected wide rose banner at 120 cols, got:\n{wide}"
 PY
-        pass "monorose-banner switches between compact (<100) and wide (>=100) layouts by PTY width"
+        pass "onerose-banner switches between compact (<100) and wide (>=100) layouts by PTY width"
     fi
 
     # 7. macOS rejects --system
@@ -148,18 +209,18 @@ run_docker_distro_test() {
         /src/install.sh --system --source /src
 
         # 2. Idempotent second run (offline) must not duplicate /etc/gitconfig include or create extra backups
-        bak_before=$(find /etc -maxdepth 2 -name "*.monorose.bak.*" 2>/dev/null | wc -l | tr -d " ")
+        bak_before=$(find /etc -maxdepth 2 -name "*.onerose.bak.*" 2>/dev/null | wc -l | tr -d " ")
         /src/install.sh --system --offline --source /src
-        bak_after=$(find /etc -maxdepth 2 -name "*.monorose.bak.*" 2>/dev/null | wc -l | tr -d " ")
+        bak_after=$(find /etc -maxdepth 2 -name "*.onerose.bak.*" 2>/dev/null | wc -l | tr -d " ")
         [[ "$bak_after" == "$bak_before" ]] || { echo "unexpected backup created on repeat --system run ($bak_before -> $bak_after)"; exit 1; }
-        inc_cnt=$(grep -Fc "/etc/monorose/gitconfig" /etc/gitconfig)
+        inc_cnt=$(grep -Fc "/etc/onerose/gitconfig" /etc/gitconfig)
         [[ "$inc_cnt" -eq 1 ]] || { echo "duplicate /etc/gitconfig include: $inc_cnt"; exit 1; }
         [[ -f /etc/skel/.zshrc ]] || { echo "missing /etc/skel/.zshrc"; exit 1; }
         [[ -f /etc/skel/.hushlogin ]] || { echo "missing /etc/skel/.hushlogin"; exit 1; }
         [[ -f /root/.hushlogin ]] || { echo "missing /root/.hushlogin"; exit 1; }
 
         # 3. Verify core binaries actually execute (catches glibc mismatches) and delta gitconfig
-        for cmd in zsh starship eza rg fzf zoxide delta duf btop monorose-banner; do
+        for cmd in zsh starship eza rg fzf zoxide delta duf btop onerose-banner; do
             command -v "$cmd" >/dev/null 2>&1 || { echo "missing binary: $cmd"; exit 1; }
         done
         starship --version >/dev/null
@@ -175,17 +236,17 @@ run_docker_distro_test() {
             || { echo "git pager is not delta"; exit 1; }
 
         # 4. Verify root zsh, OS icon hex, starship prompt, and banner
-        root_hex=$(zsh -ic '\''printf "%s" "$MONOROSE_BADGE"'\'' | od -An -tx1 | tr -d " \n")
+        root_hex=$(zsh -i +o zle -c '\''printf "%s" "$ONEROSE_BADGE"'\'' | od -An -tx1 | tr -d " \n")
         [[ "$root_hex" == "$EXPECTED_HEX" ]] || { echo "root badge hex mismatch: got $root_hex, want $EXPECTED_HEX"; exit 1; }
-        zsh -ic '\''starship prompt --status=0 --cmd-duration=0 >/dev/null'\''
-        /usr/local/bin/monorose-banner
+        zsh -i +o zle -c '\''starship prompt --status=0 --cmd-duration=0 >/dev/null'\''
+        /usr/local/bin/onerose-banner
 
         # 5. Create new regular user and verify inherited system setup + user-level offline override
         zsh_path="$(command -v zsh)"
         useradd -m -s "$zsh_path" testuser
         [[ -f /home/testuser/.zshrc ]] || { echo "new user missing .zshrc from /etc/skel"; exit 1; }
         [[ -f /home/testuser/.hushlogin ]] || { echo "new user missing .hushlogin from /etc/skel"; exit 1; }
-        user_hex=$(su - testuser -c '\''zsh -ic "printf \"%s\" \"\$MONOROSE_BADGE\""'\'' | od -An -tx1 | tr -d " \n")
+        user_hex=$(su - testuser -c '\''zsh -i +o zle -c "printf \"%s\" \"\$ONEROSE_BADGE\""'\'' | od -An -tx1 | tr -d " \n")
         [[ "$user_hex" == "$EXPECTED_HEX" ]] || { echo "user badge hex mismatch: got $user_hex, want $EXPECTED_HEX"; exit 1; }
 
         # 5b. Verify existing SUDO_USER without .zshrc gets both .zshrc and .hushlogin (no zsh-newuser-install wizard)
@@ -199,10 +260,21 @@ run_docker_distro_test() {
         # 6. Run --user --offline --mark inside regular user + repeat run for idempotency
         su - testuser -c '\''/src/install.sh --user --offline --source /src --mark custom-u'\''
         su - testuser -c '\''/src/install.sh --user --offline --source /src --mark custom-u'\''
-        hook_cnt=$(grep -Fc "# >>> monorose >>>" /home/testuser/.zshrc)
+        hook_cnt=$(grep -Fc "# >>> onerose >>>" /home/testuser/.zshrc)
         [[ "$hook_cnt" -eq 1 ]] || { echo "duplicate user hook: $hook_cnt"; exit 1; }
-        custom_badge=$(su - testuser -c '\''zsh -ic "print -rn -- \$MONOROSE_BADGE"'\'')
+        custom_badge=$(su - testuser -c '\''zsh -i +o zle -c "print -rn -- \$ONEROSE_BADGE"'\'')
         [[ "$custom_badge" == "custom-u" ]] || { echo "user mark mismatch: $custom_badge"; exit 1; }
+
+        # 7. Upgrade the previous system layout, including the original banner command.
+        printf "[include]\n    path = /etc/monorose/gitconfig\n" > /etc/gitconfig
+        printf "old-host\n" > /etc/monorose-mark
+        printf "# monorose-banner · Cross-platform (macOS & Linux) compact status banner\n" > /usr/local/bin/monorose-banner
+        /src/install.sh --system --offline
+        /src/install.sh --system --offline
+        [[ "$(git config --system --get-all include.path)" == /etc/onerose/gitconfig ]]
+        [[ "$(cat /etc/onerose-mark)" == old-host && "$(monorose-banner --badge)" == old-host ]]
+        [[ "$(MONOROSE_MARK=legacy onerose-banner --badge)" == legacy ]]
+        [[ "$(su - testuser -c "onerose-banner --badge")" == custom-u ]]
         echo "OK: ${DISTRO_NAME} passed all checks"
     '
     pass "Docker test passed for ${name}"
@@ -217,6 +289,8 @@ arch_image() {
 }
 
 main() {
+    unset ONEROSE_MARK MONOROSE_MARK STARSHIP_CONFIG
+    export TERM=xterm-256color
     local target="${1:-all}"
     case "$target" in
         local)

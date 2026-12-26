@@ -1,4 +1,4 @@
-name: monorose-demo
+name: onerose-demo
 
 x-demo-common: &demo-common
   init: true
@@ -8,7 +8,7 @@ x-demo-common: &demo-common
   environment:
     TERM: xterm-256color
     COLORTERM: truecolor
-    MONOROSE_BANNER: always
+    ONEROSE_BANNER: always
 
 services:
   debian:
@@ -18,7 +18,7 @@ services:
       dockerfile: demo/Dockerfile
       args:
         BASE_IMAGE: ${DEBIAN_IMAGE:-debian:trixie-slim}
-    hostname: monorose-debian
+    hostname: onerose-debian
     ports:
       - "127.0.0.1:2222:22"
 
@@ -29,7 +29,7 @@ services:
       dockerfile: demo/Dockerfile
       args:
         BASE_IMAGE: ${UBUNTU_IMAGE:-ubuntu:24.04}
-    hostname: monorose-ubuntu
+    hostname: onerose-ubuntu
     ports:
       - "127.0.0.1:2223:22"
 
@@ -40,6 +40,6 @@ services:
       dockerfile: demo/Dockerfile
       args:
         BASE_IMAGE: ${ARCH_IMAGE:-menci/archlinuxarm:latest}
-    hostname: monorose-arch
+    hostname: onerose-arch
     ports:
       - "127.0.0.1:2224:22"

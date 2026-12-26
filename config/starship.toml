@@ -1,9 +1,9 @@
-# monorose · Warm monochrome + pastel rose (#f5849a) accent
+# onerose · Warm monochrome + pastel rose (#f5849a) accent
 "$schema" = 'https://starship.rs/config-schema.json'
 
 format = """
 [╭─](#3a3a37) \
-${env_var.MONOROSE_BADGE}\
+${env_var.ONEROSE_BADGE}\
 $username\
 $hostname\
 [ · ](#47453f)\
@@ -18,7 +18,7 @@ $line_break\
 
 right_format = """$time"""
 
-[env_var.MONOROSE_BADGE]
+[env_var.ONEROSE_BADGE]
 style = "bold #f5849a"
 format = "[$env_value]($style) "
 

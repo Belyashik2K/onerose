@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# monorose installer · macOS (Homebrew) & Linux (Debian 13, Ubuntu 24.04, Arch)
+# onerose installer · macOS (Homebrew) & Linux (Debian 13, Ubuntu 24.04, Arch)
 # Compatible with Bash 3.2+ (default /bin/bash on macOS) and GNU Bash 5+.
 
-MONOROSE_REPO="${MONOROSE_REPO:-Belyashik2K/monorose}"
-MONOROSE_REF="${MONOROSE_REF:-main}"
+ONEROSE_REPO="${ONEROSE_REPO:-${MONOROSE_REPO:-Belyashik2K/onerose}}"
+ONEROSE_REF="${ONEROSE_REF:-${MONOROSE_REF:-main}}"
 
 # Pinned official releases for distros where tools are missing from native repos
 # (e.g. Debian 12, Ubuntu 22.04, Ubuntu 24.04)
@@ -32,9 +32,9 @@ MARK_SET=0
 SOURCE_DIR=""
 TMP_DIR=""
 
-log()  { printf '[monorose] %s\n' "$*"; }
-warn() { printf '[monorose] warning: %s\n' "$*" >&2; }
-die()  { printf '[monorose] error: %s\n' "$*" >&2; exit 1; }
+log()  { printf '[onerose] %s\n' "$*"; }
+warn() { printf '[onerose] warning: %s\n' "$*" >&2; }
+die()  { printf '[onerose] error: %s\n' "$*" >&2; exit 1; }
 
 cleanup() {
     if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
@@ -47,13 +47,13 @@ usage() {
     cat << 'EOF'
 Usage: install.sh [OPTIONS]
 
-Install the monorose terminal environment on macOS or Linux.
+Install onerose or upgrade an existing monorose installation on macOS or Linux.
 
 Options:
-  --user            Install for the current user (~/.config/monorose, ~/.local/bin)
+  --user            Install for the current user (~/.config/onerose, ~/.local/bin)
                     Default on macOS and non-root Linux.
   --system          Install system-wide on Linux (/etc/zsh/zshrc, /etc/starship.toml,
-                    /etc/monorose/gitconfig, /usr/local/bin/monorose-banner).
+                    /etc/onerose/gitconfig, /usr/local/bin/onerose-banner).
                     Default on Linux when run as root.
   --offline         Do not access the network; copy configs only from local config/.
                     Implies --no-packages and --no-chsh.
@@ -186,20 +186,20 @@ resolve_source_dir() {
         die "--offline requires a local repository checkout (pass --source <dir>)"
     fi
 
-    command -v curl >/dev/null 2>&1 || die "curl is required to download monorose configs"
-    command -v tar >/dev/null 2>&1 || die "tar is required to extract monorose configs"
+    command -v curl >/dev/null 2>&1 || die "curl is required to download onerose configs"
+    command -v tar >/dev/null 2>&1 || die "tar is required to extract onerose configs"
 
-    local url="https://github.com/${MONOROSE_REPO}/archive/${MONOROSE_REF}.tar.gz"
+    local url="https://github.com/${ONEROSE_REPO}/archive/${ONEROSE_REF}.tar.gz"
     if [[ "$DRY_RUN" -eq 1 ]]; then
         printf '[dry-run] download and extract %s\n' "$url"
-        SOURCE_DIR="/tmp/monorose-dry-run"
+        SOURCE_DIR="/tmp/onerose-dry-run"
         return 0
     fi
 
     TMP_DIR="$(mktemp -d)"
-    log "Downloading monorose configs from ${MONOROSE_REPO} (${MONOROSE_REF})..."
-    curl -fsSL "$url" -o "${TMP_DIR}/monorose.tar.gz"
-    tar -xzf "${TMP_DIR}/monorose.tar.gz" -C "$TMP_DIR"
+    log "Downloading onerose configs from ${ONEROSE_REPO} (${ONEROSE_REF})..."
+    curl -fsSL "$url" -o "${TMP_DIR}/onerose.tar.gz"
+    tar -xzf "${TMP_DIR}/onerose.tar.gz" -C "$TMP_DIR"
     local extracted=""
     for d in "${TMP_DIR}"/*; do
         if [[ -d "${d}/config" ]]; then
@@ -211,24 +211,23 @@ resolve_source_dir() {
     SOURCE_DIR="$extracted"
 }
 
-backup_file_user() {
-    local target="$1"
-    [[ -f "$target" ]] || return 0
-    local stamp
-    stamp="$(date +%Y%m%d-%H%M%S)"
-    local bak="${target}.monorose.bak.${stamp}"
-    log "Backing up ${target} -> ${bak}"
-    run_cmd cp -p "$target" "$bak"
+run_install() {
+    if [[ "$MODE" == system ]]; then
+        run_root "$@"
+    else
+        run_cmd "$@"
+    fi
 }
 
-backup_file_root() {
+backup_file() {
     local target="$1"
     [[ -f "$target" ]] || return 0
     local stamp
     stamp="$(date +%Y%m%d-%H%M%S)"
-    local bak="${target}.monorose.bak.${stamp}"
+    local bak="${target}.onerose.bak.${stamp}"
+    if [[ -e "$bak" ]]; then bak="${bak}.$$"; fi
     log "Backing up ${target} -> ${bak}"
-    run_root cp -p "$target" "$bak"
+    run_install cp -p "$target" "$bak"
 }
 
 files_equal() {
@@ -473,15 +472,113 @@ install_packages() {
     esac
 }
 
+# Replace only complete installer-generated blocks, in place relative to user settings.
+render_zshrc() {
+    local hook='[ -r "${XDG_CONFIG_HOME:-$HOME/.config}/onerose/zshrc" ] && source "${XDG_CONFIG_HOME:-$HOME/.config}/onerose/zshrc"'
+    awk -v hook="$hook" '
+        function emit() {
+            print "# >>> onerose >>>"
+            print hook
+            print "# <<< onerose <<<"
+            found = 1
+        }
+        /^# >>> (monorose|onerose) >>>$/ {
+            name = $3
+            expected = hook
+            gsub(/onerose/, name, expected)
+            if ((getline line) != 1 || line != expected ||
+                (getline line) != 1 || line != "# <<< " name " <<<") exit 1
+            if (!found) emit()
+            next
+        }
+        /^# <<< (monorose|onerose) <<<$/ { exit 1 }
+        { print }
+        END { if (!found) { if (NR) print ""; emit() } }
+    ' "$1"
+}
+
+render_gitconfig() {
+    INCLUDE_PATH="$2" awk '
+        function expanded(path) {
+            if (substr(path, 1, 2) == "~/") return ENVIRON["HOME"] substr(path, 2)
+            return path
+        }
+        BEGIN {
+            dest = ENVIRON["INCLUDE_PATH"]
+            current = expanded(dest)
+            old = current
+            sub(/\/onerose\/gitconfig$/, "/monorose/gitconfig", old)
+        }
+        /^[[:space:]]*\[/ { inc = (tolower($0) ~ /^[[:space:]]*\[include\][[:space:]]*$/) }
+        inc && /^[[:space:]]*path[[:space:]]*=/ {
+            path = $0
+            sub(/^[[:space:]]*path[[:space:]]*=[[:space:]]*/, "", path)
+            path = expanded(path)
+            if (path == old || path == current) {
+                if (!found) print "    path = " dest
+                found = 1
+                next
+            }
+        }
+        { print }
+        END {
+            if (!found) {
+                if (NR) print ""
+                print "[include]"
+                print "    path = " dest
+            }
+        }
+    ' "$1"
+}
+
+update_config() {
+    local target="$1" tmp="$2"
+    if files_equal "$target" "$tmp"; then return 0; fi
+    if [[ -s "$target" ]]; then backup_file "$target"; fi
+    log "Updating ${target}"
+    if [[ "$MODE" == system && ! -e "$target" ]]; then
+        run_root install -m 0644 "$tmp" "$target"
+    else
+        run_install cp "$tmp" "$target"
+    fi
+}
+
+install_gitconfig() {
+    local target="$1" include_path="$2" bin_dir="$3" input=/dev/null
+    if [[ "$NO_PACKAGES" -eq 0 && "$DRY_RUN" -eq 0 ]] && ! command -v delta >/dev/null 2>&1 && [[ ! -x "${bin_dir}/delta" ]]; then
+        warn "delta is not installed; skipping ${target} include so git pager stays functional"
+        return 0
+    fi
+    [[ -f "$target" ]] && input="$target"
+    render_gitconfig "$input" "$include_path" > "$TMP_DIR/gitconfig"
+    update_config "$target" "$TMP_DIR/gitconfig"
+}
+
+install_banner() {
+    local bin_dir="$1" old="$1/monorose-banner"
+    run_install install -m 0755 "${SOURCE_DIR}/config/bin/onerose-banner" "${bin_dir}/onerose-banner"
+    # Keep scripts and already-open shells working, without replacing unrelated commands.
+    if [[ -f "$old" && ! -L "$old" ]] && grep -Fq '# monorose-banner · Cross-platform' "$old"; then
+        backup_file "$old"
+        run_install ln -sf onerose-banner "$old"
+    fi
+}
+
+migrate_mark() {
+    if [[ "$MARK_SET" -eq 0 && -f "$1" && ! -e "$2" ]]; then
+        log "Copying host mark from $1 to $2"
+        run_install cp -p "$1" "$2"
+    fi
+}
+
 install_configs_user() {
-    local conf_dir="${XDG_CONFIG_HOME:-$HOME/.config}/monorose"
+    local config="${XDG_CONFIG_HOME:-$HOME/.config}"
+    local conf_dir="${config}/onerose"
     local bin_dir="${HOME}/.local/bin"
-    local zshrc_file="${HOME}/.zshrc"
-    local gitconfig_file="${HOME}/.gitconfig"
     local include_path="${conf_dir}/gitconfig"
     if [[ -z "${XDG_CONFIG_HOME:-}" ]]; then
         # shellcheck disable=SC2088
-        include_path="~/.config/monorose/gitconfig"
+        include_path="~/.config/onerose/gitconfig"
     fi
 
     log "Installing user-level configs into ${conf_dir} and ${bin_dir}..."
@@ -489,50 +586,10 @@ install_configs_user() {
     run_cmd cp "${SOURCE_DIR}/config/zshrc" "${conf_dir}/zshrc"
     run_cmd cp "${SOURCE_DIR}/config/starship.toml" "${conf_dir}/starship.toml"
     run_cmd cp "${SOURCE_DIR}/config/gitconfig" "${conf_dir}/gitconfig"
-    run_cmd install -m 0755 "${SOURCE_DIR}/config/bin/monorose-banner" "${bin_dir}/monorose-banner"
-
-    # Idempotently hook ~/.zshrc
-    local marker_start="# >>> monorose >>>"
-    local marker_end="# <<< monorose <<<"
-    if [[ -f "$zshrc_file" ]] && grep -Fq "$marker_start" "$zshrc_file"; then
-        log "${zshrc_file} already contains monorose hook"
-    else
-        if [[ -s "$zshrc_file" ]]; then
-            backup_file_user "$zshrc_file"
-        fi
-        log "Adding monorose hook to ${zshrc_file}"
-        if [[ "$DRY_RUN" -eq 1 ]]; then
-            printf '[dry-run] append monorose source block to %s\n' "$zshrc_file"
-        else
-            {
-                [[ -s "$zshrc_file" ]] && printf '\n'
-                printf '%s\n' "$marker_start"
-                printf '[ -r "${XDG_CONFIG_HOME:-$HOME/.config}/monorose/zshrc" ] && source "${XDG_CONFIG_HOME:-$HOME/.config}/monorose/zshrc"\n'
-                printf '%s\n' "$marker_end"
-            } >> "$zshrc_file"
-        fi
-    fi
-
-    # Idempotently include gitconfig without overwriting user identity
-    if [[ "$NO_PACKAGES" -eq 0 && "$DRY_RUN" -eq 0 ]] && ! command -v delta >/dev/null 2>&1 && [[ ! -x "${bin_dir}/delta" ]]; then
-        warn "delta is not installed; skipping ${gitconfig_file} include so git pager stays functional"
-    elif [[ -f "$gitconfig_file" ]] && grep -Fq "$include_path" "$gitconfig_file"; then
-        log "${gitconfig_file} already includes ${include_path}"
-    else
-        if [[ -s "$gitconfig_file" ]]; then
-            backup_file_user "$gitconfig_file"
-        fi
-        log "Adding [include] ${include_path} to ${gitconfig_file}"
-        if [[ "$DRY_RUN" -eq 1 ]]; then
-            printf '[dry-run] append [include] path = %s to %s\n' "$include_path" "$gitconfig_file"
-        else
-            {
-                [[ -s "$gitconfig_file" ]] && printf '\n'
-                printf '[include]\n'
-                printf '    path = %s\n' "$include_path"
-            } >> "$gitconfig_file"
-        fi
-    fi
+    install_banner "$bin_dir"
+    migrate_mark "$config/monorose/mark" "$conf_dir/mark"
+    update_config "$HOME/.zshrc" "$TMP_DIR/zshrc"
+    install_gitconfig "$HOME/.gitconfig" "$include_path" "$bin_dir"
 
     if [[ "$MARK_SET" -eq 1 ]]; then
         log "Writing host mark to ${conf_dir}/mark"
@@ -554,50 +611,27 @@ install_configs_user() {
 install_configs_system() {
     local etc_zshrc="/etc/zsh/zshrc"
     local etc_starship="/etc/starship.toml"
-    local etc_monorose_dir="/etc/monorose"
+    local etc_onerose_dir="/etc/onerose"
     local etc_gitconfig="/etc/gitconfig"
-    local bin_target="/usr/local/bin/monorose-banner"
-    local include_path="${etc_monorose_dir}/gitconfig"
+    local include_path="${etc_onerose_dir}/gitconfig"
 
     log "Installing system-wide configs into /etc and /usr/local/bin..."
-    run_root install -d -m 0755 /etc/zsh "$etc_monorose_dir" /usr/local/bin /etc/skel
+    run_root install -d -m 0755 /etc/zsh "$etc_onerose_dir" /usr/local/bin /etc/skel
+    install_banner /usr/local/bin
+    migrate_mark /etc/monorose-mark /etc/onerose-mark
 
     if [[ -f "$etc_zshrc" ]] && ! files_equal "${SOURCE_DIR}/config/zshrc" "$etc_zshrc"; then
-        backup_file_root "$etc_zshrc"
+        backup_file "$etc_zshrc"
     fi
     run_root install -m 0644 "${SOURCE_DIR}/config/zshrc" "$etc_zshrc"
 
     if [[ -f "$etc_starship" ]] && ! files_equal "${SOURCE_DIR}/config/starship.toml" "$etc_starship"; then
-        backup_file_root "$etc_starship"
+        backup_file "$etc_starship"
     fi
     run_root install -m 0644 "${SOURCE_DIR}/config/starship.toml" "$etc_starship"
 
     run_root install -m 0644 "${SOURCE_DIR}/config/gitconfig" "$include_path"
-    if [[ "$NO_PACKAGES" -eq 0 && "$DRY_RUN" -eq 0 ]] && ! command -v delta >/dev/null 2>&1 && [[ ! -x /usr/local/bin/delta ]]; then
-        warn "delta is not installed; skipping ${etc_gitconfig} include so git pager stays functional"
-    elif [[ -f "$etc_gitconfig" ]] && grep -Fq "$include_path" "$etc_gitconfig"; then
-        log "${etc_gitconfig} already includes ${include_path}"
-    else
-        if [[ -s "$etc_gitconfig" ]]; then
-            backup_file_root "$etc_gitconfig"
-        fi
-        log "Adding [include] ${include_path} to ${etc_gitconfig}"
-        if [[ "$DRY_RUN" -eq 1 ]]; then
-            printf '[dry-run] append [include] path = %s to %s\n' "$include_path" "$etc_gitconfig"
-        else
-            local tmp_git
-            tmp_git="$(mktemp)"
-            if [[ -s "$etc_gitconfig" ]]; then
-                cat "$etc_gitconfig" > "$tmp_git"
-                printf '\n' >> "$tmp_git"
-            fi
-            printf '[include]\n    path = %s\n' "$include_path" >> "$tmp_git"
-            run_root install -m 0644 "$tmp_git" "$etc_gitconfig"
-            rm -f "$tmp_git"
-        fi
-    fi
-
-    run_root install -m 0755 "${SOURCE_DIR}/config/bin/monorose-banner" "$bin_target"
+    install_gitconfig "$etc_gitconfig" "$include_path" /usr/local/bin
 
     if [[ ! -f /etc/skel/.zshrc ]]; then
         log "Creating /etc/skel/.zshrc"
@@ -643,14 +677,14 @@ install_configs_system() {
     fi
 
     if [[ "$MARK_SET" -eq 1 ]]; then
-        log "Writing host mark to /etc/monorose-mark"
+        log "Writing host mark to /etc/onerose-mark"
         if [[ "$DRY_RUN" -eq 1 ]]; then
-            printf '[dry-run] write "%s" to /etc/monorose-mark\n' "$MARK_VALUE"
+            printf '[dry-run] write "%s" to /etc/onerose-mark\n' "$MARK_VALUE"
         else
             local tmp_mark
             tmp_mark="$(mktemp)"
             printf '%s\n' "$MARK_VALUE" > "$tmp_mark"
-            run_root install -m 0644 "$tmp_mark" /etc/monorose-mark
+            run_root install -m 0644 "$tmp_mark" /etc/onerose-mark
             rm -f "$tmp_mark"
         fi
     fi
@@ -717,6 +751,15 @@ maybe_change_shell() {
 main() {
     log "Detected OS: ${OS_UNAME}, install mode: ${MODE}"
     resolve_source_dir
+    if [[ "$DRY_RUN" -eq 0 && ! -f "$SOURCE_DIR/config/bin/onerose-banner" ]]; then
+        die "Expected onerose sources; check --source or ONEROSE_REF"
+    fi
+    [[ -n "$TMP_DIR" ]] || TMP_DIR="$(mktemp -d)"
+    if [[ "$MODE" == user ]]; then
+        local input=/dev/null
+        [[ -f "$HOME/.zshrc" ]] && input="$HOME/.zshrc"
+        render_zshrc "$input" > "$TMP_DIR/zshrc" || die "Check the edited or incomplete theme block in $HOME/.zshrc before upgrading"
+    fi
     install_packages
     if [[ "$MODE" == "system" ]]; then
         install_configs_system
@@ -724,7 +767,7 @@ main() {
         install_configs_user
     fi
     maybe_change_shell
-    log "Done. Start a new zsh session (or run 'exec zsh') to activate monorose."
+    log "Done. Start a new zsh session (or run 'exec zsh') to activate onerose."
 }
 
 main

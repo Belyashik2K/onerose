@@ -45,15 +45,15 @@ RUN set -eux; \
 ENV LANG=en_US.UTF-8 \
     LC_ALL=en_US.UTF-8
 
-# Install monorose system-wide using the real installer
-COPY install.sh /tmp/monorose-src/install.sh
-COPY config /tmp/monorose-src/config
+# Install onerose system-wide using the real installer
+COPY install.sh /tmp/onerose-src/install.sh
+COPY config /tmp/onerose-src/config
 COPY demo/setup-demo.sh /usr/local/sbin/setup-demo.sh
 
-RUN chmod 0755 /tmp/monorose-src/install.sh /usr/local/sbin/setup-demo.sh \
-    && /tmp/monorose-src/install.sh --system --source /tmp/monorose-src \
+RUN chmod 0755 /tmp/onerose-src/install.sh /usr/local/sbin/setup-demo.sh \
+    && /tmp/onerose-src/install.sh --system --source /tmp/onerose-src \
     && /usr/local/sbin/setup-demo.sh \
-    && rm -rf /tmp/monorose-src /usr/local/sbin/setup-demo.sh
+    && rm -rf /tmp/onerose-src /usr/local/sbin/setup-demo.sh
 
 # Local sandbox SSH config (bound only to 127.0.0.1 via demo/compose.yaml)
 RUN mkdir -p /run/sshd /etc/ssh/sshd_config.d \
@@ -64,7 +64,7 @@ RUN mkdir -p /run/sshd /etc/ssh/sshd_config.d \
         'PermitRootLogin no' \
         'PrintMotd no' \
         'AcceptEnv LANG LC_* COLORTERM' \
-        > /etc/ssh/sshd_config.d/99-monorose-demo.conf
+        > /etc/ssh/sshd_config.d/99-onerose-demo.conf
 
 EXPOSE 22
 CMD ["/usr/sbin/sshd", "-D", "-e"]

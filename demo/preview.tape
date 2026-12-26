@@ -1,4 +1,4 @@
-# Reproducible terminal preview for monorose README
+# Reproducible terminal preview for onerose README
 # Regenerate with: docker compose -f demo/compose.yaml build debian && vhs demo/preview.tape
 
 Output assets/preview.gif
@@ -17,7 +17,7 @@ Set Framerate 24
 Set TypingSpeed 45ms
 Set CursorBlink false
 
-Set Theme { "name": "monorose", "black": "#171716", "red": "#ff6b6b", "green": "#9be15d", "yellow": "#f5849a", "blue": "#a8a8a2", "magenta": "#f5849a", "cyan": "#d4d4ce", "white": "#f2f2ee", "brightBlack": "#5e5b55", "brightRed": "#ff6b6b", "brightGreen": "#9be15d", "brightYellow": "#f5849a", "brightBlue": "#c2c2bc", "brightMagenta": "#f9b4c2", "brightCyan": "#f2f2ee", "brightWhite": "#ffffff", "background": "#0e0e0e", "foreground": "#f2f2ee", "selection": "#222220", "cursor": "#f5849a" }
+Set Theme { "name": "onerose", "black": "#171716", "red": "#ff6b6b", "green": "#9be15d", "yellow": "#f5849a", "blue": "#a8a8a2", "magenta": "#f5849a", "cyan": "#d4d4ce", "white": "#f2f2ee", "brightBlack": "#5e5b55", "brightRed": "#ff6b6b", "brightGreen": "#9be15d", "brightYellow": "#f5849a", "brightBlue": "#c2c2bc", "brightMagenta": "#f9b4c2", "brightCyan": "#f2f2ee", "brightWhite": "#ffffff", "background": "#0e0e0e", "foreground": "#f2f2ee", "selection": "#222220", "cursor": "#f5849a" }
 
 Hide
 Type "docker compose -f demo/compose.yaml run --rm -u demo debian zsh -l"
@@ -42,7 +42,7 @@ Type "gd"
 Enter
 Sleep 2.2s
 
-Type "export MONOROSE_MARK=prod"
+Type "export ONEROSE_MARK=prod"
 Enter
 Sleep 1.4s
 
@@ -50,7 +50,7 @@ Type "false"
 Enter
 Sleep 1.6s
 
-Type "unset MONOROSE_MARK && deactivate"
+Type "unset ONEROSE_MARK && deactivate"
 Enter
 Sleep 1s
 
