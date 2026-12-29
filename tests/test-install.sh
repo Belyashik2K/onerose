@@ -205,12 +205,40 @@ run_docker_distro_test() {
     docker_args+=(-v "${REPO_ROOT}:/src:ro" -e "EXPECTED_HEX=${expected_hex}" -e "DISTRO_NAME=${name}" "$image")
 
     docker "${docker_args[@]}" bash -euo pipefail -c '
+        login_shell() { getent passwd "$1" | cut -d: -f7; }
+        check_zsh_login() {
+            [[ "$(login_shell "$1")" -ef "$zsh_path" ]] || { echo "$1 still uses $(login_shell "$1")"; exit 1; }
+            [[ -f /home/$1/.zshrc && "$(stat -c %U "/home/$1/.zshrc")" == "$1" ]] || { echo "$1 missing own .zshrc"; exit 1; }
+            su - "$1" -c '\''test -n "$ZSH_VERSION"'\'' || { echo "$1 did not log in with zsh"; exit 1; }
+        }
+
+        # A direct root install must cover accounts created before /etc/skel was populated.
+        unset SUDO_USER
+        useradd -m -s /bin/bash beforeuser
+        useradd -m -s /bin/sh customuser
+        echo "export KEEP_ME=yes" > /home/customuser/.zshrc
+        useradd -r -m -s /bin/bash serviceuser
+        nologin="$(command -v nologin)"
+        useradd -m -s "$nologin" blockeduser
+        useradd -m -s /bin/false otheruser
+        rm -f /home/{beforeuser,serviceuser,blockeduser,otheruser}/.zshrc
+
         # 1. System-wide online install (also verifies starship SHA-256 on Ubuntu 24.04)
         /src/install.sh --system --source /src
+        zsh_path="$(command -v zsh)"
+        check_zsh_login beforeuser
+        [[ "$(login_shell root)" -ef "$zsh_path" && -f /root/.zshrc ]]
+        [[ "$(stat -c %U /home/beforeuser/.hushlogin)" == beforeuser ]]
+        [[ "$(login_shell customuser)" -ef "$zsh_path" && "$(cat /home/customuser/.zshrc)" == "export KEEP_ME=yes" ]]
+        [[ "$(login_shell serviceuser)" == /bin/bash && "$(login_shell blockeduser)" == "$nologin" ]]
+        [[ "$(login_shell otheruser)" == /bin/false ]]
+        for u in serviceuser blockeduser otheruser; do
+            [[ ! -e /home/$u/.zshrc && ! -e /home/$u/.hushlogin ]] || { echo "unexpected changes for $u"; exit 1; }
+        done
 
-        # 2. Idempotent second run (offline) must not duplicate /etc/gitconfig include or create extra backups
+        # 2. Repeat shell setup too: no duplicate defaults, gitconfig includes or extra backups.
         bak_before=$(find /etc -maxdepth 2 -name "*.onerose.bak.*" 2>/dev/null | wc -l | tr -d " ")
-        /src/install.sh --system --offline --source /src
+        /src/install.sh --system --no-packages --source /src
         bak_after=$(find /etc -maxdepth 2 -name "*.onerose.bak.*" 2>/dev/null | wc -l | tr -d " ")
         [[ "$bak_after" == "$bak_before" ]] || { echo "unexpected backup created on repeat --system run ($bak_before -> $bak_after)"; exit 1; }
         inc_cnt=$(grep -Fc "/etc/onerose/gitconfig" /etc/gitconfig)
@@ -242,20 +270,42 @@ run_docker_distro_test() {
         /usr/local/bin/onerose-banner
 
         # 5. Create new regular user and verify inherited system setup + user-level offline override
-        zsh_path="$(command -v zsh)"
-        useradd -m -s "$zsh_path" testuser
-        [[ -f /home/testuser/.zshrc ]] || { echo "new user missing .zshrc from /etc/skel"; exit 1; }
+        useradd -m testuser
+        check_zsh_login testuser
         [[ -f /home/testuser/.hushlogin ]] || { echo "new user missing .hushlogin from /etc/skel"; exit 1; }
+        if [[ -f /etc/adduser.conf ]] && command -v adduser >/dev/null; then
+            comment=--gecos
+            if adduser --help | grep -q -- "--comment"; then comment=--comment; fi
+            adduser --quiet --disabled-password "$comment" "" addeduser
+            check_zsh_login addeduser
+        fi
         user_hex=$(su - testuser -c '\''zsh -i +o zle -c "printf \"%s\" \"\$ONEROSE_BADGE\""'\'' | od -An -tx1 | tr -d " \n")
         [[ "$user_hex" == "$EXPECTED_HEX" ]] || { echo "user badge hex mismatch: got $user_hex, want $EXPECTED_HEX"; exit 1; }
 
-        # 5b. Verify existing SUDO_USER without .zshrc gets both .zshrc and .hushlogin (no zsh-newuser-install wizard)
+        # 5b. Preview and opt-outs must leave login shells and new-user defaults alone.
         useradd -m -s /bin/bash existinguser
         rm -f /home/existinguser/.zshrc /home/existinguser/.hushlogin
+        useradd -D -s /bin/sh
+        /src/install.sh --system --no-packages --dry-run >/dev/null
+        [[ ! -e /home/existinguser/.zshrc && "$(login_shell existinguser)" == /bin/bash ]]
+        useradd -D | grep -Fxq "SHELL=/bin/sh"
+        /src/install.sh --system --no-packages --no-chsh --keep-motd
+        [[ -f /home/existinguser/.zshrc && ! -e /home/existinguser/.hushlogin ]]
+        [[ "$(login_shell existinguser)" == /bin/bash ]]
+        rm /home/existinguser/.zshrc
         SUDO_USER=existinguser /src/install.sh --system --offline --source /src
+        [[ "$(login_shell existinguser)" == /bin/bash ]]
+        useradd -D | grep -Fxq "SHELL=/bin/sh"
         [[ -f /home/existinguser/.zshrc ]] || { echo "SUDO_USER missing .zshrc"; exit 1; }
         [[ -f /home/existinguser/.hushlogin ]] || { echo "SUDO_USER missing .hushlogin"; exit 1; }
         [[ "$(stat -c %U /home/existinguser/.zshrc)" == "existinguser" ]] || { echo "wrong owner on SUDO_USER .zshrc"; exit 1; }
+
+        # A caller without sbin on PATH must still get the useradd default.
+        rm /home/beforeuser/.zshrc
+        PATH=/usr/bin:/bin /src/install.sh --system --no-packages
+        check_zsh_login beforeuser
+        check_zsh_login existinguser
+        [[ "$(useradd -D | sed -n "s/^SHELL=//p")" -ef "$zsh_path" ]]
 
         # 6. Run --user --offline --mark inside regular user + repeat run for idempotency
         su - testuser -c '\''/src/install.sh --user --offline --source /src --mark custom-u'\''

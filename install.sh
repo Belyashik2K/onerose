@@ -54,13 +54,15 @@ Options:
                     Default on macOS and non-root Linux.
   --system          Install system-wide on Linux (/etc/zsh/zshrc, /etc/starship.toml,
                     /etc/onerose/gitconfig, /usr/local/bin/onerose-banner).
+                    Set Zsh for root, regular local Bash/sh/dash users and new
+                    accounts (useradd and Debian/Ubuntu adduser).
                     Default on Linux when run as root.
   --offline         Do not access the network; copy configs only from local config/.
                     Implies --no-packages and --no-chsh.
   --no-packages     Skip installing packages via brew/apt/pacman.
   --mark <value>    Set a custom host badge override (replaces auto OS icon).
-  --keep-motd       Do not create ~/.hushlogin (or /etc/skel/.hushlogin in --system).
-  --no-chsh         Do not change the login shell to zsh.
+  --keep-motd       Skip .hushlogin in home directories and /etc/skel.
+  --no-chsh         Keep existing login shells and new-account defaults.
   --source <dir>    Path to repository root containing config/.
   --dry-run         Print actions without modifying the system.
   -h, --help        Show this help message.
@@ -633,48 +635,7 @@ install_configs_system() {
     run_root install -m 0644 "${SOURCE_DIR}/config/gitconfig" "$include_path"
     install_gitconfig "$etc_gitconfig" "$include_path" /usr/local/bin
 
-    if [[ ! -f /etc/skel/.zshrc ]]; then
-        log "Creating /etc/skel/.zshrc"
-        if [[ "$DRY_RUN" -eq 1 ]]; then
-            printf '[dry-run] create /etc/skel/.zshrc\n'
-        else
-            local tmp_skel
-            tmp_skel="$(mktemp)"
-            printf '# User overrides can go here; defaults come from /etc/zsh/zshrc\n' > "$tmp_skel"
-            run_root install -m 0644 "$tmp_skel" /etc/skel/.zshrc
-            rm -f "$tmp_skel"
-        fi
-    fi
-
-    if [[ ! -f /root/.zshrc ]]; then
-        if [[ "$DRY_RUN" -eq 1 ]]; then
-            printf '[dry-run] create /root/.zshrc\n'
-        else
-            local tmp_root
-            tmp_root="$(mktemp)"
-            printf '# Root overrides can go here; defaults come from /etc/zsh/zshrc\n' > "$tmp_root"
-            run_root install -m 0644 "$tmp_root" /root/.zshrc
-            rm -f "$tmp_root"
-        fi
-    fi
-
-    local sudo_home=""
-    if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
-        sudo_home="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
-        if [[ -n "$sudo_home" && -d "$sudo_home" && ! -f "${sudo_home}/.zshrc" ]]; then
-            log "Creating ${sudo_home}/.zshrc for ${SUDO_USER} (prevents zsh-newuser-install wizard)"
-            if [[ "$DRY_RUN" -eq 1 ]]; then
-                printf '[dry-run] create %s/.zshrc\n' "$sudo_home"
-            else
-                local tmp_sudo_zshrc
-                tmp_sudo_zshrc="$(mktemp)"
-                printf '# User overrides can go here; defaults come from /etc/zsh/zshrc\n' > "$tmp_sudo_zshrc"
-                run_root install -m 0644 "$tmp_sudo_zshrc" "${sudo_home}/.zshrc"
-                run_root chown "${SUDO_USER}:" "${sudo_home}/.zshrc" 2>/dev/null || true
-                rm -f "$tmp_sudo_zshrc"
-            fi
-        fi
-    fi
+    ensure_zsh_home root /etc/skel
 
     if [[ "$MARK_SET" -eq 1 ]]; then
         log "Writing host mark to /etc/onerose-mark"
@@ -688,26 +649,108 @@ install_configs_system() {
             rm -f "$tmp_mark"
         fi
     fi
+}
 
-    if [[ "$KEEP_MOTD" -eq 0 ]]; then
-        [[ -e /etc/skel/.hushlogin ]] || run_root touch /etc/skel/.hushlogin
-        [[ -e /root/.hushlogin ]] || run_root touch /root/.hushlogin
-        if [[ -n "$sudo_home" && -d "$sudo_home" && ! -e "${sudo_home}/.hushlogin" ]]; then
-            run_root touch "${sudo_home}/.hushlogin"
-            run_root chown "${SUDO_USER}:" "${sudo_home}/.hushlogin" 2>/dev/null || true
+ensure_zsh_home() {
+    local user="$1" home="$2"
+    if [[ -f "$home/.zshrc" && ( "$KEEP_MOTD" -eq 1 || -f "$home/.hushlogin" ) ]]; then
+        return 0
+    fi
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        if [[ ! -e "$home/.zshrc" && ! -L "$home/.zshrc" ]]; then
+            printf '[dry-run] create %s/.zshrc as %s\n' "$home" "$user"
         fi
+        if [[ "$KEEP_MOTD" -eq 0 && ! -e "$home/.hushlogin" && ! -L "$home/.hushlogin" ]]; then
+            printf '[dry-run] create %s/.hushlogin as %s\n' "$home" "$user"
+        fi
+        return 0
+    fi
+
+    # Never write as root inside a user's home. Preserve personal files and symlinks.
+    local as_user=()
+    if [[ "$user" != root ]]; then
+        as_user=(runuser -u "$user" --)
+    fi
+    run_root "${as_user[@]}" /bin/sh -euC -c '
+        umask 022
+        cd "$1"
+        if [ ! -e .zshrc ] && [ ! -L .zshrc ]; then
+            echo "# User overrides can go here; defaults come from /etc/zsh/zshrc" > .zshrc
+        fi
+        if [ "$2" = 0 ] && [ ! -e .hushlogin ] && [ ! -L .hushlogin ]; then
+            : > .hushlogin
+        fi
+    ' sh "$home" "$KEEP_MOTD"
+}
+
+configure_system_users() {
+    local zsh_path="$1" uid_min=1000 uid_max=60000 key value user uid home shell
+    if [[ -r /etc/login.defs ]]; then
+        while read -r key value _; do
+            case "$key" in
+                UID_MIN) uid_min="$value" ;;
+                UID_MAX) uid_max="$value" ;;
+            esac
+        done < /etc/login.defs
+    fi
+
+    # Local accounts only. Leave service accounts and alternative shells alone.
+    while IFS=: read -r user _ uid _ _ home shell; do
+        if [[ "$user" != root && ( "$uid" -lt "$uid_min" || "$uid" -gt "$uid_max" ) ]]; then
+            continue
+        fi
+        case "${shell##*/}" in
+            bash|sh|dash|zsh) ;;
+            *) continue ;;
+        esac
+        [[ "$home" == /* && "$home" != / && -d "$home" ]] || continue
+        if ! ensure_zsh_home "$user" "$home"; then
+            warn "could not prepare ${home} for ${user}; leaving login shell unchanged"
+            continue
+        fi
+        if [[ -n "$zsh_path" && "$shell" != */zsh ]]; then
+            log "Setting login shell for ${user} to ${zsh_path}"
+            run_root chsh -s "$zsh_path" "$user" || warn "failed to change shell for ${user}"
+        fi
+    done < /etc/passwd
+}
+
+configure_new_users() {
+    local zsh_path="$1"
+    if command -v useradd >/dev/null 2>&1 && ! useradd -D | grep -Fxq "SHELL=$zsh_path"; then
+        backup_file /etc/default/useradd
+        log "Setting the useradd default shell to ${zsh_path}"
+        run_root useradd -D -s "$zsh_path"
+    fi
+
+    # Debian and Ubuntu adduser supply their own shell, overriding useradd.
+    if [[ -f /etc/adduser.conf ]]; then
+        awk -v shell="$zsh_path" '
+            /^[[:space:]]*DSHELL[[:space:]]*=/ {
+                if (!found++) print "DSHELL=" shell
+                next
+            }
+            { print }
+            END { if (!found) print "DSHELL=" shell }
+        ' /etc/adduser.conf > "$TMP_DIR/adduser.conf"
+        update_config /etc/adduser.conf "$TMP_DIR/adduser.conf"
     fi
 }
 
-maybe_change_shell() {
-    [[ "$NO_CHSH" -eq 0 ]] || return 0
-    [[ "$OS_UNAME" == "Linux" ]] || return 0
-
+configure_shells() {
     local zsh_path=""
-    zsh_path="$(command -v zsh 2>/dev/null || true)"
-    [[ -n "$zsh_path" ]] || return 0
+    if [[ "$MODE" == system ]]; then
+        # A regular user's PATH can omit useradd or point to a private Zsh.
+        local PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/usr/local/sbin
+    fi
+    if [[ "$NO_CHSH" -eq 0 && "$OS_UNAME" == Linux ]]; then
+        zsh_path="$(command -v zsh 2>/dev/null || true)"
+        if [[ -z "$zsh_path" && "$MODE" == system && "$DRY_RUN" -eq 1 && "$NO_PACKAGES" -eq 0 ]]; then
+            zsh_path=/usr/bin/zsh
+        fi
+    fi
 
-    if [[ -r /etc/shells ]] && ! grep -Fxq "$zsh_path" /etc/shells; then
+    if [[ -n "$zsh_path" && -r /etc/shells ]] && ! grep -Fxq "$zsh_path" /etc/shells; then
         if [[ "$MODE" == "system" ]]; then
             log "Registering ${zsh_path} in /etc/shells"
             if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -722,19 +765,11 @@ maybe_change_shell() {
     fi
 
     if [[ "$MODE" == "system" ]]; then
-        local target_users=("root")
-        if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
-            target_users+=("$SUDO_USER")
+        configure_system_users "$zsh_path"
+        if [[ -n "$zsh_path" ]]; then
+            configure_new_users "$zsh_path"
         fi
-        local u="" cur_sh=""
-        for u in "${target_users[@]}"; do
-            cur_sh="$(getent passwd "$u" 2>/dev/null | cut -d: -f7 || true)"
-            if [[ "$cur_sh" != "$zsh_path" ]]; then
-                log "Setting login shell for ${u} to ${zsh_path}"
-                run_root chsh -s "$zsh_path" "$u" || warn "failed to change shell for ${u}"
-            fi
-        done
-    else
+    elif [[ -n "$zsh_path" ]]; then
         local cur_sh=""
         cur_sh="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f7 || echo "${SHELL:-}")"
         if [[ "$cur_sh" != "$zsh_path" ]]; then
@@ -766,7 +801,7 @@ main() {
     else
         install_configs_user
     fi
-    maybe_change_shell
+    configure_shells
     log "Done. Start a new zsh session (or run 'exec zsh') to activate onerose."
 }
 

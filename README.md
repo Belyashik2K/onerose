@@ -37,12 +37,16 @@ curl -fsSL https://raw.githubusercontent.com/Belyashik2K/onerose/main/install.sh
 ### Linux (Debian 12–13, Ubuntu 22.04–26.04, Arch Linux, WSL2)
 
 ```sh
-# System-wide for all users (including root)
+# System-wide for root, existing local users and new accounts
 curl -fsSL https://raw.githubusercontent.com/Belyashik2K/onerose/main/install.sh | sudo bash -s -- --system
 
 # User-level only (no system-wide shell/gitconfig changes)
 curl -fsSL https://raw.githubusercontent.com/Belyashik2K/onerose/main/install.sh | bash -s -- --user
 ```
+
+With `--system`, `root` and regular local users who use Bash, `sh` or `dash` switch to Zsh on their next login. The installer creates missing `~/.zshrc` and `~/.hushlogin` files for these accounts and existing Zsh users. It preserves personal files, uses the regular UID range from `/etc/login.defs` for non-root accounts, and skips accounts without a home directory or with other shells such as Fish or `nologin`.
+
+New users created with `useradd -m` or Debian/Ubuntu `adduser` inherit the starter files from `/etc/skel` and use Zsh by default. If you install `adduser` later, rerun the system installer to update `/etc/adduser.conf`. **`useradd -r` shares the same shell default.** Specify `-s /usr/sbin/nologin` for service accounts that should have no interactive login.
 
 ### From a local clone (including offline mode)
 
@@ -65,7 +69,7 @@ sudo ./install.sh --system --offline  # copy configs only, no network / package 
 | `--no-packages` | Skip `brew` / `apt` / `pacman` package installation. |
 | `--mark <value>` | Set a persistent host badge override (`~/.config/onerose/mark` or `/etc/onerose-mark`). |
 | `--keep-motd` | Do not create `~/.hushlogin` (keep the default system MOTD). |
-| `--no-chsh` | Do not change the login shell to `zsh`. |
+| `--no-chsh` | Keep existing login shells and the defaults for new accounts. |
 | `--dry-run` | Print planned actions without modifying files. |
 
 ### Updating or upgrading from monorose
@@ -76,6 +80,8 @@ From an updated checkout, run the installer in the same mode you used before. Ad
 ./install.sh --user --offline          # Current user (macOS or Linux)
 sudo ./install.sh --system --offline   # System-wide (Linux)
 ```
+
+To enable Zsh for existing and future users after an earlier system install, run `sudo ./install.sh --system --no-packages` from the updated checkout.
 
 The installer backs up changed startup files as `*.onerose.bak.<timestamp>`, replaces the standard Zsh and Git entries, and copies the old host mark if you have no new one. It leaves the old config directory in place. If you edited the managed block in `~/.zshrc`, move your custom lines outside the block before upgrading.
 
