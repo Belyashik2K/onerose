@@ -31,6 +31,10 @@ MARK_VALUE=""
 MARK_SET=0
 SOURCE_DIR=""
 TMP_DIR=""
+STATE_DIR=""
+STATE_FILE=""
+BACKUP_DIR=""
+STARTER_ZSHRC_LINE="# User overrides can go here; defaults come from /etc/zsh/zshrc"
 
 log()  { printf '[onerose] %s\n' "$*"; }
 warn() { printf '[onerose] warning: %s\n' "$*" >&2; }
@@ -232,20 +236,114 @@ backup_file() {
     run_install cp -p "$target" "$bak"
 }
 
+file_sha256() {
+    local target="$1"
+    [[ -f "$target" ]] || return 1
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$target" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$target" | awk '{print $1}'
+    else
+        return 1
+    fi
+}
+
+string_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        printf '%s' "$1" | sha256sum | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        printf '%s' "$1" | shasum -a 256 | awk '{print $1}'
+    else
+        return 1
+    fi
+}
+
 files_equal() {
     local a="$1" b="$2"
     [[ -f "$a" && -f "$b" ]] || return 1
     if command -v cmp >/dev/null 2>&1; then
         cmp -s "$a" "$b"
         return $?
-    elif command -v sha256sum >/dev/null 2>&1; then
-        [[ "$(sha256sum "$a" | awk '{print $1}')" == "$(sha256sum "$b" | awk '{print $1}')" ]]
-        return $?
-    elif command -v shasum >/dev/null 2>&1; then
-        [[ "$(shasum -a 256 "$a" | awk '{print $1}')" == "$(shasum -a 256 "$b" | awk '{print $1}')" ]]
-        return $?
     fi
-    return 1
+    local ha="" hb=""
+    ha="$(file_sha256 "$a" || true)"
+    hb="$(file_sha256 "$b" || true)"
+    [[ -n "$ha" && "$ha" == "$hb" ]]
+}
+
+init_state_paths() {
+    if [[ "$MODE" == "system" ]]; then
+        STATE_DIR="/var/lib/onerose"
+    else
+        STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/onerose"
+    fi
+    STATE_FILE="${STATE_DIR}/state"
+    BACKUP_DIR="${STATE_DIR}/backups"
+}
+
+ensure_state_file() {
+    [[ "$DRY_RUN" -eq 0 ]] || return 0
+    if [[ -f "$STATE_FILE" ]]; then
+        return 0
+    fi
+    run_install install -d -m 0755 "$STATE_DIR" "$BACKUP_DIR"
+    local tmp_state=""
+    tmp_state="$(mktemp)"
+    printf 'version\t1\nmode\t%s\n' "$MODE" > "$tmp_state"
+    run_install install -m 0644 "$tmp_state" "$STATE_FILE"
+    rm -f "$tmp_state"
+}
+
+state_has_entry() {
+    local rec_type="$1" rec_key="$2"
+    [[ -r "$STATE_FILE" ]] || return 1
+    awk -F '\t' -v t="$rec_type" -v k="$rec_key" '
+        $1 == t && $2 == k { found = 1; exit }
+        END { exit !found }
+    ' "$STATE_FILE"
+}
+
+state_record_once() {
+    local rec_type="$1" rec_key="$2" rec_val="${3:-}"
+    [[ "$DRY_RUN" -eq 0 ]] || return 0
+    ensure_state_file
+    if state_has_entry "$rec_type" "$rec_key"; then
+        return 0
+    fi
+    if [[ $# -ge 3 ]]; then
+        printf '%s\t%s\t%s\n' "$rec_type" "$rec_key" "$rec_val" | run_install tee -a "$STATE_FILE" >/dev/null
+    else
+        printf '%s\t%s\n' "$rec_type" "$rec_key" | run_install tee -a "$STATE_FILE" >/dev/null
+    fi
+}
+
+record_file_origin() {
+    local target="$1" backup_name="$2"
+    [[ "$DRY_RUN" -eq 0 ]] || return 0
+    ensure_state_file
+    if state_has_entry "file_orig" "$target" || state_has_entry "file_absent" "$target"; then
+        return 0
+    fi
+    if [[ -f "$target" ]]; then
+        run_install cp -p "$target" "${BACKUP_DIR}/${backup_name}"
+        state_record_once "file_orig" "$target" "$backup_name"
+    elif [[ ! -e "$target" && ! -L "$target" ]]; then
+        state_record_once "file_absent" "$target"
+    fi
+}
+
+record_file_presence() {
+    local target="$1"
+    [[ "$DRY_RUN" -eq 0 ]] || return 0
+    ensure_state_file
+    if state_has_entry "file_present" "$target" || state_has_entry "file_absent" "$target" || state_has_entry "file_orig" "$target"; then
+        return 0
+    fi
+    if [[ -e "$target" || -L "$target" ]]; then
+        state_record_once "file_present" "$target"
+    else
+        state_record_once "file_absent" "$target"
+    fi
 }
 
 install_pinned_tarball() {
@@ -287,6 +385,7 @@ install_pinned_tarball() {
         install -m 0755 "$extracted_bin" "${dest_dir}/${bin_name}"
     fi
     rm -rf "$work_dir"
+    state_record_once "installed_bin" "${dest_dir}/${bin_name}"
     log "Installed ${bin_name} ${version} to ${dest_dir}/${bin_name}"
 }
 
@@ -505,29 +604,98 @@ render_gitconfig() {
             if (substr(path, 1, 2) == "~/") return ENVIRON["HOME"] substr(path, 2)
             return path
         }
+        function extract_path(line,    p) {
+            p = line
+            sub(/^[[:space:]]*path[[:space:]]*=[[:space:]]*/, "", p)
+            sub(/[[:space:]]*$/, "", p)
+            return p
+        }
+        function is_our_path(p,    ep) {
+            ep = expanded(p)
+            return (ep == old || ep == current)
+        }
+        function emit_block() {
+            print "# >>> onerose >>>"
+            print "[include]"
+            print "    path = " dest
+            print "# <<< onerose <<<"
+            printed_any = 1
+            last_blank = 0
+            found = 1
+        }
+        function out_line(s) {
+            print s
+            printed_any = 1
+            last_blank = (s ~ /^[[:space:]]*$/)
+        }
         BEGIN {
             dest = ENVIRON["INCLUDE_PATH"]
             current = expanded(dest)
             old = current
             sub(/\/onerose\/gitconfig$/, "/monorose/gitconfig", old)
         }
-        /^[[:space:]]*\[/ { inc = (tolower($0) ~ /^[[:space:]]*\[include\][[:space:]]*$/) }
-        inc && /^[[:space:]]*path[[:space:]]*=/ {
-            path = $0
-            sub(/^[[:space:]]*path[[:space:]]*=[[:space:]]*/, "", path)
-            path = expanded(path)
-            if (path == old || path == current) {
-                if (!found) print "    path = " dest
-                found = 1
-                next
-            }
-        }
-        { print }
+        { lines[++n] = $0 }
         END {
+            i = 1
+            while (i <= n) {
+                if (lines[i] ~ /^# >>> (monorose|onerose) >>>$/) {
+                    name = lines[i]
+                    sub(/^# >>> /, "", name)
+                    sub(/ >>>$/, "", name)
+                    if (i + 3 > n) exit 1
+                    if (tolower(lines[i + 1]) !~ /^[[:space:]]*\[include\][[:space:]]*$/) exit 1
+                    if (lines[i + 2] !~ /^[[:space:]]*path[[:space:]]*=/) exit 1
+                    p = extract_path(lines[i + 2])
+                    if (!is_our_path(p) && p !~ /\/(mono|one)rose\/gitconfig$/) exit 1
+                    if (lines[i + 3] != "# <<< " name " <<<") exit 1
+                    if (!found) emit_block()
+                    i += 4
+                    continue
+                }
+                if (lines[i] ~ /^# <<< (monorose|onerose) <<<$/) {
+                    exit 1
+                }
+                if (tolower(lines[i]) ~ /^[[:space:]]*\[include\][[:space:]]*$/) {
+                    j = i + 1
+                    has_ours = 0
+                    has_other = 0
+                    while (j <= n && lines[j] !~ /^[[:space:]]*\[/ && lines[j] !~ /^# >>> (monorose|onerose) >>>$/ && lines[j] !~ /^# <<< (monorose|onerose) <<<$/) {
+                        if (lines[j] ~ /^[[:space:]]*path[[:space:]]*=/ && is_our_path(extract_path(lines[j]))) {
+                            has_ours = 1
+                        } else if (lines[j] !~ /^[[:space:]]*$/) {
+                            has_other = 1
+                        }
+                        j++
+                    }
+                    if (!has_ours) {
+                        for (k = i; k < j; k++) out_line(lines[k])
+                    } else if (!has_other) {
+                        if (!found) emit_block()
+                        k = j - 1
+                        trailing = 0
+                        while (k > i && lines[k] ~ /^[[:space:]]*$/) {
+                            trailing++
+                            k--
+                        }
+                        for (k = 0; k < trailing; k++) out_line("")
+                    } else {
+                        out_line(lines[i])
+                        for (k = i + 1; k < j; k++) {
+                            if (lines[k] ~ /^[[:space:]]*path[[:space:]]*=/ && is_our_path(extract_path(lines[k]))) {
+                                continue
+                            }
+                            out_line(lines[k])
+                        }
+                    }
+                    i = j
+                    continue
+                }
+                out_line(lines[i])
+                i++
+            }
             if (!found) {
-                if (NR) print ""
-                print "[include]"
-                print "    path = " dest
+                if (printed_any && !last_blank) print ""
+                emit_block()
             }
         }
     ' "$1"
@@ -552,7 +720,9 @@ install_gitconfig() {
         return 0
     fi
     [[ -f "$target" ]] && input="$target"
-    render_gitconfig "$input" "$include_path" > "$TMP_DIR/gitconfig"
+    render_gitconfig "$input" "$include_path" > "$TMP_DIR/gitconfig" \
+        || die "Check the edited or incomplete theme block in ${target} before upgrading"
+    record_file_presence "$target"
     update_config "$target" "$TMP_DIR/gitconfig"
 }
 
@@ -561,8 +731,10 @@ install_banner() {
     run_install install -m 0755 "${SOURCE_DIR}/config/bin/onerose-banner" "${bin_dir}/onerose-banner"
     # Keep scripts and already-open shells working, without replacing unrelated commands.
     if [[ -f "$old" && ! -L "$old" ]] && grep -Fq '# monorose-banner · Cross-platform' "$old"; then
+        record_file_origin "$old" "legacy-monorose-banner"
         backup_file "$old"
         run_install ln -sf onerose-banner "$old"
+        state_record_once "created_symlink" "$old" "onerose-banner"
     fi
 }
 
@@ -584,12 +756,14 @@ install_configs_user() {
     fi
 
     log "Installing user-level configs into ${conf_dir} and ${bin_dir}..."
+    ensure_state_file
     run_cmd mkdir -p "$conf_dir" "$bin_dir"
     run_cmd cp "${SOURCE_DIR}/config/zshrc" "${conf_dir}/zshrc"
     run_cmd cp "${SOURCE_DIR}/config/starship.toml" "${conf_dir}/starship.toml"
     run_cmd cp "${SOURCE_DIR}/config/gitconfig" "${conf_dir}/gitconfig"
     install_banner "$bin_dir"
     migrate_mark "$config/monorose/mark" "$conf_dir/mark"
+    record_file_presence "$HOME/.zshrc"
     update_config "$HOME/.zshrc" "$TMP_DIR/zshrc"
     install_gitconfig "$HOME/.gitconfig" "$include_path" "$bin_dir"
 
@@ -603,9 +777,12 @@ install_configs_user() {
     fi
 
     if [[ "$KEEP_MOTD" -eq 0 ]]; then
-        if [[ ! -e "${HOME}/.hushlogin" ]]; then
+        if [[ ! -e "${HOME}/.hushlogin" && ! -L "${HOME}/.hushlogin" ]]; then
             log "Creating ${HOME}/.hushlogin to silence default system MOTD"
             run_cmd touch "${HOME}/.hushlogin"
+            local empty_sha=""
+            empty_sha="$(string_sha256 "" || true)"
+            state_record_once "created_file" "${HOME}/.hushlogin" "$empty_sha"
         fi
     fi
 }
@@ -618,15 +795,18 @@ install_configs_system() {
     local include_path="${etc_onerose_dir}/gitconfig"
 
     log "Installing system-wide configs into /etc and /usr/local/bin..."
+    ensure_state_file
     run_root install -d -m 0755 /etc/zsh "$etc_onerose_dir" /usr/local/bin /etc/skel
     install_banner /usr/local/bin
     migrate_mark /etc/monorose-mark /etc/onerose-mark
 
+    record_file_origin "$etc_zshrc" "etc-zsh-zshrc"
     if [[ -f "$etc_zshrc" ]] && ! files_equal "${SOURCE_DIR}/config/zshrc" "$etc_zshrc"; then
         backup_file "$etc_zshrc"
     fi
     run_root install -m 0644 "${SOURCE_DIR}/config/zshrc" "$etc_zshrc"
 
+    record_file_origin "$etc_starship" "etc-starship.toml"
     if [[ -f "$etc_starship" ]] && ! files_equal "${SOURCE_DIR}/config/starship.toml" "$etc_starship"; then
         backup_file "$etc_starship"
     fi
@@ -671,16 +851,33 @@ ensure_zsh_home() {
     if [[ "$user" != root ]]; then
         as_user=(runuser -u "$user" --)
     fi
-    run_root "${as_user[@]}" /bin/sh -euC -c '
+    local created_out=""
+    created_out="$(run_root "${as_user[@]}" /bin/sh -euC -c '
         umask 022
         cd "$1"
         if [ ! -e .zshrc ] && [ ! -L .zshrc ]; then
-            echo "# User overrides can go here; defaults come from /etc/zsh/zshrc" > .zshrc
+            printf "%s\n" "$3" > .zshrc
+            printf "zshrc\n"
         fi
         if [ "$2" = 0 ] && [ ! -e .hushlogin ] && [ ! -L .hushlogin ]; then
             : > .hushlogin
+            printf "hushlogin\n"
         fi
-    ' sh "$home" "$KEEP_MOTD"
+    ' sh "$home" "$KEEP_MOTD" "$STARTER_ZSHRC_LINE")" || return $?
+
+    local item="" starter_sha="" empty_sha=""
+    while IFS= read -r item; do
+        case "$item" in
+            zshrc)
+                starter_sha="$(string_sha256 "${STARTER_ZSHRC_LINE}"$'\n' || true)"
+                state_record_once "created_file" "${home}/.zshrc" "$starter_sha"
+                ;;
+            hushlogin)
+                empty_sha="$(string_sha256 "" || true)"
+                state_record_once "created_file" "${home}/.hushlogin" "$empty_sha"
+                ;;
+        esac
+    done <<< "$created_out"
 }
 
 configure_system_users() {
@@ -710,21 +907,48 @@ configure_system_users() {
         fi
         if [[ -n "$zsh_path" && "$shell" != */zsh ]]; then
             log "Setting login shell for ${user} to ${zsh_path}"
-            run_root chsh -s "$zsh_path" "$user" || warn "failed to change shell for ${user}"
+            if run_root chsh -s "$zsh_path" "$user"; then
+                state_record_once "user_shell" "$user" "$shell"
+            else
+                warn "failed to change shell for ${user}"
+            fi
         fi
     done < /etc/passwd
 }
 
+read_adduser_dshell() {
+    awk '
+        /^[[:space:]]*DSHELL[[:space:]]*=/ {
+            val = $0
+            sub(/^[[:space:]]*DSHELL[[:space:]]*=[[:space:]]*/, "", val)
+            sub(/[[:space:]]*$/, "", val)
+            print val
+            found = 1
+            exit
+        }
+        END { if (!found) print "__ABSENT__" }
+    ' "$1"
+}
+
 configure_new_users() {
     local zsh_path="$1"
-    if command -v useradd >/dev/null 2>&1 && ! useradd -D | grep -Fxq "SHELL=$zsh_path"; then
-        backup_file /etc/default/useradd
-        log "Setting the useradd default shell to ${zsh_path}"
-        run_root useradd -D -s "$zsh_path"
+    if command -v useradd >/dev/null 2>&1; then
+        local old_useradd_shell=""
+        old_useradd_shell="$(useradd -D | sed -n 's/^SHELL=//p' | head -n 1 || true)"
+        if [[ "$old_useradd_shell" != "$zsh_path" ]]; then
+            backup_file /etc/default/useradd
+            log "Setting the useradd default shell to ${zsh_path}"
+            run_root useradd -D -s "$zsh_path"
+            if [[ -n "$old_useradd_shell" ]]; then
+                state_record_once "useradd_shell" "default" "$old_useradd_shell"
+            fi
+        fi
     fi
 
     # Debian and Ubuntu adduser supply their own shell, overriding useradd.
     if [[ -f /etc/adduser.conf ]]; then
+        local old_dshell=""
+        old_dshell="$(read_adduser_dshell /etc/adduser.conf)"
         awk -v shell="$zsh_path" '
             /^[[:space:]]*DSHELL[[:space:]]*=/ {
                 if (!found++) print "DSHELL=" shell
@@ -733,7 +957,10 @@ configure_new_users() {
             { print }
             END { if (!found) print "DSHELL=" shell }
         ' /etc/adduser.conf > "$TMP_DIR/adduser.conf"
-        update_config /etc/adduser.conf "$TMP_DIR/adduser.conf"
+        if ! files_equal /etc/adduser.conf "$TMP_DIR/adduser.conf"; then
+            state_record_once "adduser_dshell" "default" "$old_dshell"
+            update_config /etc/adduser.conf "$TMP_DIR/adduser.conf"
+        fi
     fi
 }
 
@@ -757,6 +984,7 @@ configure_shells() {
                 printf '[dry-run] append %s to /etc/shells\n' "$zsh_path"
             else
                 printf '%s\n' "$zsh_path" | run_root tee -a /etc/shells >/dev/null
+                state_record_once "etc_shells_added" "$zsh_path"
             fi
         else
             warn "${zsh_path} is not listed in /etc/shells; skipping chsh"
@@ -775,7 +1003,13 @@ configure_shells() {
         if [[ "$cur_sh" != "$zsh_path" ]]; then
             if [[ -t 0 ]]; then
                 log "Changing login shell to ${zsh_path}"
-                run_cmd chsh -s "$zsh_path" || warn "run 'chsh -s ${zsh_path}' manually to set zsh as your login shell"
+                if run_cmd chsh -s "$zsh_path"; then
+                    if [[ -n "$cur_sh" ]]; then
+                        state_record_once "user_shell" "$(id -un)" "$cur_sh"
+                    fi
+                else
+                    warn "run 'chsh -s ${zsh_path}' manually to set zsh as your login shell"
+                fi
             else
                 log "To make zsh your default shell, run: chsh -s ${zsh_path}"
             fi
@@ -785,6 +1019,7 @@ configure_shells() {
 
 main() {
     log "Detected OS: ${OS_UNAME}, install mode: ${MODE}"
+    init_state_paths
     resolve_source_dir
     if [[ "$DRY_RUN" -eq 0 && ! -f "$SOURCE_DIR/config/bin/onerose-banner" ]]; then
         die "Expected onerose sources; check --source or ONEROSE_REF"
@@ -794,6 +1029,18 @@ main() {
         local input=/dev/null
         [[ -f "$HOME/.zshrc" ]] && input="$HOME/.zshrc"
         render_zshrc "$input" > "$TMP_DIR/zshrc" || die "Check the edited or incomplete theme block in $HOME/.zshrc before upgrading"
+        if [[ -f "$HOME/.gitconfig" ]]; then
+            local check_include="${XDG_CONFIG_HOME:-$HOME/.config}/onerose/gitconfig"
+            if [[ -z "${XDG_CONFIG_HOME:-}" ]]; then
+                # shellcheck disable=SC2088
+                check_include="~/.config/onerose/gitconfig"
+            fi
+            render_gitconfig "$HOME/.gitconfig" "$check_include" > /dev/null \
+                || die "Check the edited or incomplete theme block in $HOME/.gitconfig before upgrading"
+        fi
+    elif [[ -f /etc/gitconfig ]]; then
+        render_gitconfig /etc/gitconfig "/etc/onerose/gitconfig" > /dev/null \
+            || die "Check the edited or incomplete theme block in /etc/gitconfig before upgrading"
     fi
     install_packages
     if [[ "$MODE" == "system" ]]; then

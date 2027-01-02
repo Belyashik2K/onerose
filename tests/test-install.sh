@@ -27,7 +27,7 @@ assert_eq() {
 
 test_user_upgrade() {
     local home="$1" config="$1/custom config" bin="$1/.local/bin"
-    local install=(env HOME="$home" XDG_CONFIG_HOME="$config" bash "$REPO_ROOT/install.sh" --user --offline)
+    local install=(env HOME="$home" XDG_CONFIG_HOME="$config" XDG_STATE_HOME="" bash "$REPO_ROOT/install.sh" --user --offline)
     mkdir -p "$config/monorose" "$bin"
     printf 'server\n' > "$config/monorose/mark"
     printf '# monorose-banner · Cross-platform (macOS & Linux) compact status banner\n' > "$bin/monorose-banner"
@@ -55,6 +55,16 @@ EOF
     assert_eq "$(git config --file "$home/.gitconfig" user.name)" "Test User" "preserved Git identity"
     assert_eq "$(cat "$config/onerose/mark")" server "migrated host mark"
     [[ -L "$bin/monorose-banner" ]] || fail "missing compatibility link"
+    grep -Fq '# >>> onerose >>>' "$home/.gitconfig" || fail "missing gitconfig start marker after upgrade"
+    grep -Fq '# <<< onerose <<<' "$home/.gitconfig" || fail "missing gitconfig end marker after upgrade"
+    local state_file="$home/.local/state/onerose/state"
+    [[ -f "$state_file" ]] || fail "missing user state file after upgrade"
+    grep -Fxq "$(printf 'file_orig\t%s\tlegacy-monorose-banner' "$bin/monorose-banner")" "$state_file" \
+        || fail "missing legacy-monorose-banner origin in state"
+    [[ -f "$home/.local/state/onerose/backups/legacy-monorose-banner" ]] \
+        || fail "missing legacy-monorose-banner backup file"
+    grep -Fxq "$(printf 'created_symlink\t%s\tonerose-banner' "$bin/monorose-banner")" "$state_file" \
+        || fail "missing monorose-banner symlink entry in state"
     HOME="$home" ZDOTDIR="$home" XDG_CONFIG_HOME="$config" MONOROSE_MARK=legacy \
         STARSHIP_CONFIG="$config/monorose/starship.toml" zsh -i +o zle -c '
         [[ $EXISTING_VAR == 1 && $AFTER_HOOK == 1 && $STARSHIP_CONFIG == "$XDG_CONFIG_HOME/onerose/starship.toml" ]] || exit 1
@@ -76,6 +86,14 @@ EOF
     grep -Fxq 'export CUSTOM=1' "$home/.zshrc" || fail "edited hook was overwritten"
     assert_eq "$(cat "$config/onerose/mark")" replacement "refused upgrade changed mark"
     pass "edited theme blocks stop the upgrade before writing"
+
+    # Edited gitconfig theme block must also stop the upgrade before writing.
+    cp "$home/original-zshrc" "$home/.zshrc"
+    printf '# >>> onerose >>>\n[include]\n    path = ~/custom.gitconfig\n# <<< onerose <<<\n' > "$home/.gitconfig"
+    if "${install[@]}" --mark changed2 >/dev/null 2>&1; then fail "accepted an edited gitconfig block"; fi
+    grep -Fq 'path = ~/custom.gitconfig' "$home/.gitconfig" || fail "edited gitconfig block was overwritten"
+    assert_eq "$(cat "$config/onerose/mark")" replacement "refused gitconfig upgrade changed mark"
+    pass "edited gitconfig theme blocks stop the upgrade before writing"
 }
 
 run_local_user_tests() {
@@ -92,13 +110,14 @@ run_local_user_tests() {
     printf '[user]\n    name = Test User\n' > "${tmp_home}/.gitconfig"
 
     # 1. --dry-run makes no modifications
-    HOME="$tmp_home" XDG_CONFIG_HOME="" bash "${REPO_ROOT}/install.sh" --user --offline --dry-run --mark testmark >/dev/null
+    HOME="$tmp_home" XDG_CONFIG_HOME="" XDG_STATE_HOME="" bash "${REPO_ROOT}/install.sh" --user --offline --dry-run --mark testmark >/dev/null
     [[ ! -d "${tmp_home}/.config/onerose" ]] || fail "dry-run should not create ~/.config/onerose"
+    [[ ! -d "${tmp_home}/.local/state/onerose" ]] || fail "dry-run should not create state dir"
     [[ ! -e "${tmp_home}/.hushlogin" ]] || fail "dry-run should not create ~/.hushlogin"
     pass "dry-run makes no filesystem changes"
 
     # 2. First --user --offline install with --mark
-    HOME="$tmp_home" XDG_CONFIG_HOME="" bash "${REPO_ROOT}/install.sh" --user --offline --mark local-dev >/dev/null
+    HOME="$tmp_home" XDG_CONFIG_HOME="" XDG_STATE_HOME="" bash "${REPO_ROOT}/install.sh" --user --offline --mark local-dev >/dev/null
     [[ -f "${tmp_home}/.config/onerose/zshrc" ]] || fail "missing user zshrc"
     [[ -f "${tmp_home}/.config/onerose/starship.toml" ]] || fail "missing user starship.toml"
     [[ -f "${tmp_home}/.config/onerose/gitconfig" ]] || fail "missing user gitconfig"
@@ -107,14 +126,24 @@ run_local_user_tests() {
     assert_eq "$(cat "${tmp_home}/.config/onerose/mark")" "local-dev" "mark file content"
     grep -Fq 'export EXISTING_VAR=1' "${tmp_home}/.zshrc" || fail "existing .zshrc content lost"
     grep -Fq 'name = Test User' "${tmp_home}/.gitconfig" || fail "existing .gitconfig content lost"
+    grep -Fq '# >>> onerose >>>' "${tmp_home}/.gitconfig" || fail "missing gitconfig start marker"
+    grep -Fq '# <<< onerose <<<' "${tmp_home}/.gitconfig" || fail "missing gitconfig end marker"
     ls "${tmp_home}"/.zshrc.onerose.bak.* >/dev/null 2>&1 || fail "missing .zshrc backup"
     ls "${tmp_home}"/.gitconfig.onerose.bak.* >/dev/null 2>&1 || fail "missing .gitconfig backup"
-    pass "user offline install preserves existing files, creates backups, mark, and .hushlogin"
+    local user_state="${tmp_home}/.local/state/onerose/state"
+    [[ -f "$user_state" ]] || fail "missing user state manifest"
+    grep -Fxq "$(printf 'version\t1')" "$user_state" || fail "missing state version"
+    grep -Fxq "$(printf 'mode\tuser')" "$user_state" || fail "missing state mode"
+    grep -Fxq "$(printf 'file_present\t%s' "${tmp_home}/.zshrc")" "$user_state" || fail "missing .zshrc presence in state"
+    grep -Fxq "$(printf 'file_present\t%s' "${tmp_home}/.gitconfig")" "$user_state" || fail "missing .gitconfig presence in state"
+    grep -Fq "$(printf 'created_file\t%s\t' "${tmp_home}/.hushlogin")" "$user_state" || fail "missing .hushlogin in state"
+    pass "user offline install preserves existing files, creates backups, markers, state, and .hushlogin"
 
     # 3. Idempotency on second run
-    local bak_before bak_after hook_cnt inc_cnt
+    local bak_before bak_after hook_cnt inc_cnt state_snap="${tmp_home}/state.snap"
+    cp "$user_state" "$state_snap"
     bak_before="$(ls -1 "${tmp_home}"/.*.onerose.bak.* | wc -l | tr -d ' ')"
-    HOME="$tmp_home" XDG_CONFIG_HOME="" bash "${REPO_ROOT}/install.sh" --user --offline --mark local-dev >/dev/null
+    HOME="$tmp_home" XDG_CONFIG_HOME="" XDG_STATE_HOME="" bash "${REPO_ROOT}/install.sh" --user --offline --mark local-dev >/dev/null
     bak_after="$(ls -1 "${tmp_home}"/.*.onerose.bak.* | wc -l | tr -d ' ')"
     hook_cnt="$(grep -Fc '# >>> onerose >>>' "${tmp_home}/.zshrc")"
     # shellcheck disable=SC2088
@@ -122,7 +151,8 @@ run_local_user_tests() {
     assert_eq "$bak_after" "$bak_before" "no extra backups on rerun"
     assert_eq "$hook_cnt" "1" "single onerose hook in .zshrc"
     assert_eq "$inc_cnt" "1" "single include in .gitconfig"
-    pass "user install is idempotent on repeat run"
+    cmp -s "$state_snap" "$user_state" || fail "state manifest changed on repeat install"
+    pass "user install and state manifest are idempotent on repeat run"
 
     # 4. This shell has no interactive terminal for line editing.
     local badge_out
@@ -133,18 +163,33 @@ run_local_user_tests() {
 
     # Explicit XDG_CONFIG_HOME and the implicit default can point to the same directory.
     printf '[include]\n    path = ~/.config/monorose/gitconfig\n' > "$tmp_home/.gitconfig"
-    HOME="$tmp_home" XDG_CONFIG_HOME="$tmp_home/.config" bash "$REPO_ROOT/install.sh" --user --offline >/dev/null
+    HOME="$tmp_home" XDG_CONFIG_HOME="$tmp_home/.config" XDG_STATE_HOME="" bash "$REPO_ROOT/install.sh" --user --offline >/dev/null
     assert_eq "$(git config --file "$tmp_home/.gitconfig" --get-all include.path)" \
         "$tmp_home/.config/onerose/gitconfig" "single Git include with explicit XDG_CONFIG_HOME"
     pass "upgrades the default Git include when XDG_CONFIG_HOME becomes explicit"
 
-    # 5. --keep-motd skips .hushlogin
+    # Shared [include] section keeps unrelated paths while migrating legacy onerose/monorose include into a marked block.
+    printf '[include]\n    path = ~/.gitconfig.local\n    path = ~/.config/monorose/gitconfig\n' > "$tmp_home/.gitconfig"
+    HOME="$tmp_home" XDG_CONFIG_HOME="" XDG_STATE_HOME="" bash "$REPO_ROOT/install.sh" --user --offline >/dev/null
+    HOME="$tmp_home" XDG_CONFIG_HOME="" XDG_STATE_HOME="" bash "$REPO_ROOT/install.sh" --user --offline >/dev/null
+    local all_inc=""
+    all_inc="$(git config --file "$tmp_home/.gitconfig" --get-all include.path | tr '\n' '|')"
+    # shellcheck disable=SC2088
+    assert_eq "$all_inc" '~/.gitconfig.local|~/.config/onerose/gitconfig|' "shared include preserves other paths"
+    assert_eq "$(grep -Fc '# >>> onerose >>>' "$tmp_home/.gitconfig")" "1" "single marked block in shared gitconfig"
+    pass "shared [include] section preserves other paths and isolates marked onerose block"
+
+    # 5. --keep-motd skips .hushlogin and fresh HOME records file_absent
     local tmp_home2
     tmp_home2="$(mktemp -d)"
-    HOME="$tmp_home2" XDG_CONFIG_HOME="" bash "${REPO_ROOT}/install.sh" --user --offline --keep-motd >/dev/null
+    HOME="$tmp_home2" XDG_CONFIG_HOME="" XDG_STATE_HOME="" bash "${REPO_ROOT}/install.sh" --user --offline --keep-motd >/dev/null
     [[ ! -e "${tmp_home2}/.hushlogin" ]] || fail "--keep-motd should not create .hushlogin"
+    grep -Fxq "$(printf 'file_absent\t%s' "${tmp_home2}/.zshrc")" "${tmp_home2}/.local/state/onerose/state" \
+        || fail "fresh HOME should record file_absent for .zshrc"
+    grep -Fxq "$(printf 'file_absent\t%s' "${tmp_home2}/.gitconfig")" "${tmp_home2}/.local/state/onerose/state" \
+        || fail "fresh HOME should record file_absent for .gitconfig"
     rm -rf "$tmp_home2"
-    pass "--keep-motd skips .hushlogin"
+    pass "--keep-motd skips .hushlogin and fresh HOME records file_absent in state"
 
     # 6. Banner detects narrow vs wide PTY width even when COLUMNS is unset
     if command -v python3 >/dev/null 2>&1; then
@@ -224,6 +269,8 @@ run_docker_distro_test() {
         rm -f /home/{beforeuser,serviceuser,blockeduser,otheruser}/.zshrc
 
         # 1. System-wide online install (also verifies starship SHA-256 on Ubuntu 24.04)
+        orig_root_shell="$(login_shell root)"
+        orig_useradd_shell="$(useradd -D | sed -n "s/^SHELL=//p" | head -n 1)"
         /src/install.sh --system --source /src
         zsh_path="$(command -v zsh)"
         check_zsh_login beforeuser
@@ -236,11 +283,59 @@ run_docker_distro_test() {
             [[ ! -e /home/$u/.zshrc && ! -e /home/$u/.hushlogin ]] || { echo "unexpected changes for $u"; exit 1; }
         done
 
-        # 2. Repeat shell setup too: no duplicate defaults, gitconfig includes or extra backups.
+        # 1b. Verify system state manifest and primary backups
+        state_file=/var/lib/onerose/state
+        [[ -f "$state_file" ]] || { echo "missing /var/lib/onerose/state"; exit 1; }
+        grep -Fxq "$(printf "version\t1")" "$state_file" || { echo "missing state version"; exit 1; }
+        grep -Fxq "$(printf "mode\tsystem")" "$state_file" || { echo "missing state mode"; exit 1; }
+        grep -Fq "# >>> onerose >>>" /etc/gitconfig || { echo "missing /etc/gitconfig start marker"; exit 1; }
+        grep -Fq "# <<< onerose <<<" /etc/gitconfig || { echo "missing /etc/gitconfig end marker"; exit 1; }
+        grep -Fxq "$(printf "file_absent\t/etc/starship.toml")" "$state_file" || { echo "missing file_absent for /etc/starship.toml"; exit 1; }
+        if grep -Fxq "$(printf "file_orig\t/etc/zsh/zshrc\tetc-zsh-zshrc")" "$state_file"; then
+            [[ -f /var/lib/onerose/backups/etc-zsh-zshrc ]] || { echo "missing primary backup for /etc/zsh/zshrc"; exit 1; }
+            orig_etc_zshrc_sha="$(sha256sum /var/lib/onerose/backups/etc-zsh-zshrc | awk "{print \$1}")"
+        else
+            grep -Fxq "$(printf "file_absent\t/etc/zsh/zshrc")" "$state_file" || { echo "missing origin for /etc/zsh/zshrc"; exit 1; }
+            orig_etc_zshrc_sha=""
+        fi
+        skel_zshrc_sha="$(sha256sum /etc/skel/.zshrc | awk "{print \$1}")"
+        grep -Fxq "$(printf "created_file\t/etc/skel/.zshrc\t%s" "$skel_zshrc_sha")" "$state_file" \
+            || { echo "missing or wrong sha for /etc/skel/.zshrc in state"; exit 1; }
+        grep -Fxq "$(printf "created_file\t/home/beforeuser/.zshrc\t%s" "$skel_zshrc_sha")" "$state_file" \
+            || { echo "missing /home/beforeuser/.zshrc in state"; exit 1; }
+        if grep -Fq "/home/customuser/.zshrc" "$state_file"; then
+            echo "pre-existing /home/customuser/.zshrc should not be marked created_file"; exit 1
+        fi
+        grep -Fxq "$(printf "user_shell\troot\t%s" "$orig_root_shell")" "$state_file" \
+            || { echo "missing root original shell in state"; exit 1; }
+        grep -Fxq "$(printf "user_shell\tbeforeuser\t/bin/bash")" "$state_file" \
+            || { echo "missing beforeuser original shell in state"; exit 1; }
+        grep -Fxq "$(printf "user_shell\tcustomuser\t/bin/sh")" "$state_file" \
+            || { echo "missing customuser original shell in state"; exit 1; }
+        if [[ -n "$orig_useradd_shell" && "$orig_useradd_shell" != "$zsh_path" ]]; then
+            grep -Fxq "$(printf "useradd_shell\tdefault\t%s" "$orig_useradd_shell")" "$state_file" \
+                || { echo "missing useradd_shell in state"; exit 1; }
+        fi
+        if [[ -f /etc/adduser.conf ]]; then
+            grep -Fq "$(printf "adduser_dshell\tdefault\t")" "$state_file" \
+                || { echo "missing adduser_dshell in state"; exit 1; }
+        fi
+        if [[ -x /usr/local/bin/starship ]]; then
+            grep -Fxq "$(printf "installed_bin\t/usr/local/bin/starship")" "$state_file" \
+                || { echo "missing installed_bin for downloaded starship"; exit 1; }
+        fi
+
+        # 2. Repeat shell setup too: no duplicate defaults, gitconfig includes, state mutations, or extra backups.
+        cp "$state_file" /tmp/state.before
         bak_before=$(find /etc -maxdepth 2 -name "*.onerose.bak.*" 2>/dev/null | wc -l | tr -d " ")
         /src/install.sh --system --no-packages --source /src
         bak_after=$(find /etc -maxdepth 2 -name "*.onerose.bak.*" 2>/dev/null | wc -l | tr -d " ")
         [[ "$bak_after" == "$bak_before" ]] || { echo "unexpected backup created on repeat --system run ($bak_before -> $bak_after)"; exit 1; }
+        cmp -s /tmp/state.before "$state_file" || { echo "state file changed on repeat --system run"; exit 1; }
+        if [[ -n "$orig_etc_zshrc_sha" ]]; then
+            [[ "$(sha256sum /var/lib/onerose/backups/etc-zsh-zshrc | awk "{print \$1}")" == "$orig_etc_zshrc_sha" ]] \
+                || { echo "primary backup for /etc/zsh/zshrc was overwritten"; exit 1; }
+        fi
         inc_cnt=$(grep -Fc "/etc/onerose/gitconfig" /etc/gitconfig)
         [[ "$inc_cnt" -eq 1 ]] || { echo "duplicate /etc/gitconfig include: $inc_cnt"; exit 1; }
         [[ -f /etc/skel/.zshrc ]] || { echo "missing /etc/skel/.zshrc"; exit 1; }
@@ -339,7 +434,7 @@ arch_image() {
 }
 
 main() {
-    unset ONEROSE_MARK MONOROSE_MARK STARSHIP_CONFIG
+    unset ONEROSE_MARK MONOROSE_MARK STARSHIP_CONFIG XDG_STATE_HOME
     export TERM=xterm-256color
     local target="${1:-all}"
     case "$target" in
