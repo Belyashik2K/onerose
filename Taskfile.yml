@@ -26,6 +26,16 @@ tasks:
     cmds:
       - sudo ./install.sh --system --offline
 
+  uninstall:
+    desc: Revert user-level onerose installation (keeps host mark; pass --purge to remove)
+    cmds:
+      - ./install.sh --user --uninstall {{.CLI_ARGS}}
+
+  uninstall:system:
+    desc: Revert system-wide Linux onerose installation (keeps host mark; pass --purge to remove)
+    cmds:
+      - sudo ./install.sh --system --uninstall {{.CLI_ARGS}}
+
   demo:debian:
     desc: Open interactive Debian 13 demo shell
     interactive: true

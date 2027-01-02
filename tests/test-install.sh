@@ -235,8 +235,84 @@ PY
         pass "macOS rejects --system with clear error"
     fi
 
+    test_user_uninstall "$tmp_home/uninstall"
+
     rm -rf "$tmp_home"
     trap - RETURN
+}
+
+test_user_uninstall() {
+    local root="$1"
+    mkdir -p "$root"
+
+    # Invalid flag combinations fail cleanly
+    if HOME="$root" bash "${REPO_ROOT}/install.sh" --user --purge >/dev/null 2>&1; then
+        fail "--purge without --uninstall should fail"
+    fi
+    if HOME="$root" bash "${REPO_ROOT}/install.sh" --user --restore-shell /bin/bash >/dev/null 2>&1; then
+        fail "--restore-shell without --uninstall should fail"
+    fi
+    if HOME="$root" bash "${REPO_ROOT}/install.sh" --user --uninstall --restore-shell bash >/dev/null 2>&1; then
+        fail "relative --restore-shell should fail"
+    fi
+    pass "uninstall flag validation rejects invalid combinations"
+
+    # 1. Existing user files -> install -> dry-run uninstall -> uninstall (keep mark) -> byte-for-byte restore
+    local h1="$root/h1"
+    mkdir -p "$h1"
+    printf 'export EXISTING_VAR=1\n' > "$h1/.zshrc"
+    printf '[user]\n    name = Test User\n' > "$h1/.gitconfig"
+    cp "$h1/.zshrc" "$h1/orig.zshrc"
+    cp "$h1/.gitconfig" "$h1/orig.gitconfig"
+
+    HOME="$h1" XDG_CONFIG_HOME="" XDG_STATE_HOME="" bash "${REPO_ROOT}/install.sh" --user --offline --mark myhost >/dev/null
+    HOME="$h1" XDG_CONFIG_HOME="" XDG_STATE_HOME="" bash "${REPO_ROOT}/install.sh" --user --uninstall --dry-run >/dev/null
+    [[ -f "$h1/.config/onerose/zshrc" && -f "$h1/.local/state/onerose/state" && -f "$h1/.hushlogin" ]] \
+        || fail "uninstall --dry-run modified user files"
+
+    HOME="$h1" XDG_CONFIG_HOME="" XDG_STATE_HOME="" bash "${REPO_ROOT}/install.sh" --user --uninstall >/dev/null
+    cmp -s "$h1/orig.zshrc" "$h1/.zshrc" || fail ".zshrc not restored byte-for-byte after uninstall"
+    cmp -s "$h1/orig.gitconfig" "$h1/.gitconfig" || fail ".gitconfig not restored byte-for-byte after uninstall"
+    [[ ! -e "$h1/.hushlogin" && ! -e "$h1/.local/bin/onerose-banner" && ! -e "$h1/.config/onerose/zshrc" && ! -d "$h1/.local/state/onerose" ]] \
+        || fail "leftover user files after uninstall"
+    [[ -f "$h1/.config/onerose/mark" && "$(cat "$h1/.config/onerose/mark")" == "myhost" ]] \
+        || fail "host mark should be preserved without --purge"
+    # Repeat uninstall is idempotent
+    HOME="$h1" XDG_CONFIG_HOME="" XDG_STATE_HOME="" bash "${REPO_ROOT}/install.sh" --user --uninstall >/dev/null
+    pass "user uninstall restores original configs byte-for-byte, preserves mark, and is idempotent"
+
+    # 2. Fresh HOME (file_absent) + --purge + downloaded bin removal + user-modified .hushlogin preserved
+    local h2="$root/h2"
+    mkdir -p "$h2/.local/bin"
+    HOME="$h2" XDG_CONFIG_HOME="" XDG_STATE_HOME="" bash "${REPO_ROOT}/install.sh" --user --offline --mark purgehost >/dev/null
+    printf 'keep me\n' > "$h2/.hushlogin"
+    printf '#!/bin/sh\necho fake\n' > "$h2/.local/bin/starship"
+    printf 'installed_bin\t%s\n' "$h2/.local/bin/starship" >> "$h2/.local/state/onerose/state"
+    HOME="$h2" XDG_CONFIG_HOME="" XDG_STATE_HOME="" bash "${REPO_ROOT}/install.sh" --user --uninstall --purge >/dev/null
+    [[ ! -e "$h2/.zshrc" && ! -e "$h2/.gitconfig" && ! -d "$h2/.config/onerose" && ! -e "$h2/.local/bin/starship" ]] \
+        || fail "user --uninstall --purge did not clean fresh install and downloaded binaries"
+    [[ -f "$h2/.hushlogin" && "$(cat "$h2/.hushlogin")" == "keep me" ]] \
+        || fail "modified .hushlogin should be preserved"
+    pass "user --uninstall --purge removes fresh files, mark, and downloaded binaries while preserving modified files"
+
+    # 3. Fallback user uninstall without state manifest (legacy shared include + monorose-banner symlink)
+    local h3="$root/h3"
+    mkdir -p "$h3/.local/bin"
+    printf 'export KEEP=1\n' > "$h3/.zshrc"
+    printf '[include]\n    path = ~/.gitconfig.local\n    path = ~/.config/monorose/gitconfig\n' > "$h3/.gitconfig"
+    printf '# monorose-banner · Cross-platform (macOS & Linux) compact status banner\n' > "$h3/.local/bin/monorose-banner"
+    HOME="$h3" XDG_CONFIG_HOME="" XDG_STATE_HOME="" bash "${REPO_ROOT}/install.sh" --user --offline --mark fbhost >/dev/null
+    rm -rf "$h3/.local/state/onerose"
+    HOME="$h3" XDG_CONFIG_HOME="" XDG_STATE_HOME="" bash "${REPO_ROOT}/install.sh" --user --uninstall --purge >/dev/null
+    grep -Fxq 'export KEEP=1' "$h3/.zshrc" && ! grep -Fq 'onerose' "$h3/.zshrc" \
+        || fail "fallback user uninstall failed to clean .zshrc"
+    grep -Fq 'path = ~/.gitconfig.local' "$h3/.gitconfig" && ! grep -Fq 'onerose' "$h3/.gitconfig" \
+        || fail "fallback user uninstall failed to preserve shared gitconfig include"
+    [[ -f "$h3/.local/bin/monorose-banner" && ! -L "$h3/.local/bin/monorose-banner" ]] \
+        || fail "fallback user uninstall failed to restore monorose-banner"
+    [[ ! -d "$h3/.config/onerose" && -f "$h3/.hushlogin" ]] \
+        || fail "fallback user uninstall should clean config dir and preserve unowned .hushlogin"
+    pass "fallback user uninstall cleans legacy install without state manifest"
 }
 
 run_docker_distro_test() {
@@ -271,6 +347,10 @@ run_docker_distro_test() {
         # 1. System-wide online install (also verifies starship SHA-256 on Ubuntu 24.04)
         orig_root_shell="$(login_shell root)"
         orig_useradd_shell="$(useradd -D | sed -n "s/^SHELL=//p" | head -n 1)"
+        orig_adduser_dshell=""
+        if [[ -f /etc/adduser.conf ]]; then
+            orig_adduser_dshell="$(awk "/^[[:space:]]*DSHELL[[:space:]]*=/{sub(/^[[:space:]]*DSHELL[[:space:]]*=[[:space:]]*/,\"\"); print; exit}" /etc/adduser.conf)"
+        fi
         /src/install.sh --system --source /src
         zsh_path="$(command -v zsh)"
         check_zsh_login beforeuser
@@ -331,7 +411,8 @@ run_docker_distro_test() {
         /src/install.sh --system --no-packages --source /src
         bak_after=$(find /etc -maxdepth 2 -name "*.onerose.bak.*" 2>/dev/null | wc -l | tr -d " ")
         [[ "$bak_after" == "$bak_before" ]] || { echo "unexpected backup created on repeat --system run ($bak_before -> $bak_after)"; exit 1; }
-        cmp -s /tmp/state.before "$state_file" || { echo "state file changed on repeat --system run"; exit 1; }
+        [[ "$(sha256sum /tmp/state.before | awk "{print \$1}")" == "$(sha256sum "$state_file" | awk "{print \$1}")" ]] \
+            || { echo "state file changed on repeat --system run"; exit 1; }
         if [[ -n "$orig_etc_zshrc_sha" ]]; then
             [[ "$(sha256sum /var/lib/onerose/backups/etc-zsh-zshrc | awk "{print \$1}")" == "$orig_etc_zshrc_sha" ]] \
                 || { echo "primary backup for /etc/zsh/zshrc was overwritten"; exit 1; }
@@ -420,6 +501,97 @@ run_docker_distro_test() {
         [[ "$(cat /etc/onerose-mark)" == old-host && "$(monorose-banner --badge)" == old-host ]]
         [[ "$(MONOROSE_MARK=legacy onerose-banner --badge)" == legacy ]]
         [[ "$(su - testuser -c "onerose-banner --badge")" == custom-u ]]
+
+        # 8. Full rollback checks: user uninstall, state-based system uninstall, --purge, and fallback without state.
+        su - testuser -c '\''/src/install.sh --user --uninstall --purge'\''
+        [[ ! -d /home/testuser/.config/onerose && ! -e /home/testuser/.local/bin/onerose-banner && ! -d /home/testuser/.local/state/onerose ]] \
+            || { echo "user uninstall --purge left files for testuser"; exit 1; }
+        ! grep -Fq "onerose" /home/testuser/.zshrc || { echo "onerose hook remained in testuser .zshrc"; exit 1; }
+
+        # Modify existinguser starter .zshrc and switch existinguser to /bin/sh to verify user changes are preserved.
+        echo "export KEEP_AFTER_UNINSTALL=1" >> /home/existinguser/.zshrc
+        chsh -s /bin/sh existinguser
+
+        # 8a. System uninstall --dry-run makes no changes
+        /src/install.sh --uninstall --system --dry-run >/dev/null
+        [[ -f /var/lib/onerose/state && -x /usr/local/bin/onerose-banner && "$(login_shell beforeuser)" == */zsh ]] \
+            || { echo "system uninstall --dry-run modified state"; exit 1; }
+
+        # 8b. State-based system uninstall (without --purge): restores originals, preserves mark & user edits
+        /src/install.sh --uninstall --system
+        if [[ -n "$orig_etc_zshrc_sha" ]]; then
+            [[ "$(sha256sum /etc/zsh/zshrc | awk "{print \$1}")" == "$orig_etc_zshrc_sha" ]] \
+                || { echo "/etc/zsh/zshrc not restored to primary backup"; exit 1; }
+        else
+            [[ ! -e /etc/zsh/zshrc ]] || { echo "/etc/zsh/zshrc should be removed when absent originally"; exit 1; }
+        fi
+        [[ ! -e /etc/starship.toml && ! -e /etc/gitconfig && ! -d /etc/onerose && ! -e /usr/local/bin/onerose-banner ]] \
+            || { echo "system uninstall left files behind"; exit 1; }
+        [[ -f /usr/local/bin/monorose-banner && ! -L /usr/local/bin/monorose-banner ]] \
+            || { echo "legacy monorose-banner was not restored"; exit 1; }
+        [[ ! -e /etc/skel/.zshrc && ! -e /etc/skel/.hushlogin && ! -e /home/beforeuser/.zshrc && ! -e /home/beforeuser/.hushlogin ]] \
+            || { echo "unchanged starter files were not removed"; exit 1; }
+        [[ -f /home/customuser/.zshrc && "$(cat /home/customuser/.zshrc)" == "export KEEP_ME=yes" ]] \
+            || { echo "pre-existing customuser .zshrc was altered"; exit 1; }
+        [[ -f /home/existinguser/.zshrc ]] && grep -Fq "export KEEP_AFTER_UNINSTALL=1" /home/existinguser/.zshrc \
+            || { echo "user-edited existinguser .zshrc was deleted"; exit 1; }
+        [[ "$(login_shell root)" == "$orig_root_shell" ]] || { echo "root shell not restored"; exit 1; }
+        [[ "$(login_shell beforeuser)" == "/bin/bash" ]] || { echo "beforeuser shell not restored"; exit 1; }
+        [[ "$(login_shell customuser)" == "/bin/sh" ]] || { echo "customuser shell not restored"; exit 1; }
+        [[ "$(login_shell existinguser)" == "/bin/sh" ]] || { echo "existinguser custom shell was overwritten"; exit 1; }
+        if [[ -n "$orig_useradd_shell" ]]; then
+            [[ "$(useradd -D | sed -n "s/^SHELL=//p" | head -n 1)" == "$orig_useradd_shell" ]] \
+                || { echo "useradd -D shell not restored"; exit 1; }
+        fi
+        if [[ -f /etc/adduser.conf ]]; then
+            if [[ -n "$orig_adduser_dshell" ]]; then
+                grep -Fxq "DSHELL=$orig_adduser_dshell" /etc/adduser.conf || { echo "adduser DSHELL not restored"; exit 1; }
+            else
+                ! grep -Eq "^[[:space:]]*DSHELL[[:space:]]*=" /etc/adduser.conf || { echo "added adduser DSHELL not removed"; exit 1; }
+            fi
+        fi
+        [[ -f /etc/onerose-mark && "$(cat /etc/onerose-mark)" == "old-host" ]] \
+            || { echo "/etc/onerose-mark should be preserved without --purge"; exit 1; }
+        [[ ! -d /var/lib/onerose ]] || { echo "/var/lib/onerose was not removed"; exit 1; }
+
+        # 8c. --purge removes mark and downloaded binaries recorded in state
+        rm -f /usr/local/bin/monorose-banner
+        /src/install.sh --system --no-packages --source /src --mark purge-test
+        printf "#!/bin/sh\necho fake\n" > /usr/local/bin/onerose-test-bin
+        chmod +x /usr/local/bin/onerose-test-bin
+        printf "installed_bin\t/usr/local/bin/onerose-test-bin\n" >> /var/lib/onerose/state
+        /src/install.sh --uninstall --system --purge
+        [[ ! -e /etc/onerose-mark && ! -e /usr/local/bin/onerose-test-bin && ! -d /var/lib/onerose ]] \
+            || { echo "--purge did not remove mark, downloaded bin, and state"; exit 1; }
+
+        # 8d. Fallback rollback without state manifest (v1.1.1 installs): safe default + --restore-shell
+        rm -f /etc/*.onerose.bak.* /etc/zsh/*.onerose.bak.*
+        /src/install.sh --system --no-packages --source /src --mark fb-test
+        rm -rf /var/lib/onerose
+        /src/install.sh --uninstall --system --dry-run >/dev/null
+        [[ -x /usr/local/bin/onerose-banner && "$(login_shell beforeuser)" == */zsh ]] \
+            || { echo "fallback --dry-run modified state"; exit 1; }
+        /src/install.sh --uninstall --system --purge
+        [[ ! -e /etc/starship.toml && ! -e /etc/gitconfig && ! -d /etc/onerose && ! -e /usr/local/bin/onerose-banner && ! -e /etc/onerose-mark ]] \
+            || { echo "fallback uninstall left files behind"; exit 1; }
+        [[ ! -e /etc/skel/.zshrc && ! -e /home/beforeuser/.zshrc ]] \
+            || { echo "fallback uninstall did not clean unchanged starter .zshrc"; exit 1; }
+        [[ -f /home/beforeuser/.hushlogin ]] \
+            || { echo "fallback uninstall should preserve unowned .hushlogin"; exit 1; }
+        [[ "$(login_shell root)" == */zsh && "$(login_shell beforeuser)" == */zsh ]] \
+            || { echo "fallback uninstall changed login shells without --restore-shell"; exit 1; }
+        if [[ -f /etc/zsh/zshrc ]]; then
+            echo "# post-uninstall note" >> /etc/zsh/zshrc
+        fi
+        /src/install.sh --uninstall --system --restore-shell /bin/bash
+        if [[ -f /etc/zsh/zshrc ]]; then
+            grep -Fq "# post-uninstall note" /etc/zsh/zshrc \
+                || { echo "second fallback run overwrote post-uninstall /etc/zsh/zshrc edit"; exit 1; }
+        fi
+        [[ "$(login_shell root)" == "/bin/bash" && "$(login_shell beforeuser)" == "/bin/bash" && "$(login_shell customuser)" == "/bin/bash" ]] \
+            || { echo "fallback --restore-shell did not switch Zsh accounts back to /bin/bash"; exit 1; }
+        [[ "$(useradd -D | sed -n "s/^SHELL=//p" | head -n 1)" == "/bin/bash" ]] \
+            || { echo "fallback --restore-shell did not restore useradd -D"; exit 1; }
         echo "OK: ${DISTRO_NAME} passed all checks"
     '
     pass "Docker test passed for ${name}"
