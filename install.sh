@@ -27,6 +27,9 @@ NO_PACKAGES=0
 KEEP_MOTD=0
 NO_CHSH=0
 DRY_RUN=0
+UNINSTALL=0
+PURGE=0
+RESTORE_SHELL=""
 MARK_VALUE=""
 MARK_SET=0
 SOURCE_DIR=""
@@ -68,6 +71,11 @@ Options:
   --keep-motd       Skip .hushlogin in home directories and /etc/skel.
   --no-chsh         Keep existing login shells and new-account defaults.
   --source <dir>    Path to repository root containing config/.
+  --uninstall       Revert an onerose installation (--user or --system).
+  --purge           With --uninstall: also remove host mark and downloaded binaries.
+  --restore-shell <shell>
+                    With --uninstall when no state manifest exists: switch Zsh
+                    accounts and new-user defaults back to <shell> (e.g. /bin/bash).
   --dry-run         Print actions without modifying the system.
   -h, --help        Show this help message.
 EOF
@@ -82,6 +90,13 @@ while [[ $# -gt 0 ]]; do
         --keep-motd)   KEEP_MOTD=1 ;;
         --no-chsh)     NO_CHSH=1 ;;
         --dry-run)     DRY_RUN=1 ;;
+        --uninstall)   UNINSTALL=1 ;;
+        --purge)       PURGE=1 ;;
+        --restore-shell)
+            [[ $# -ge 2 ]] || die "--restore-shell requires a shell path"
+            RESTORE_SHELL="$2"
+            shift
+            ;;
         --mark)
             [[ $# -ge 2 ]] || die "--mark requires a value"
             MARK_VALUE="$2"
@@ -122,6 +137,20 @@ fi
 
 if [[ "$OS_UNAME" == "Darwin" && "$MODE" == "system" ]]; then
     die "--system installation is only supported on Linux; use --user on macOS"
+fi
+
+if [[ "$PURGE" -eq 1 && "$UNINSTALL" -eq 0 ]]; then
+    die "--purge can only be used with --uninstall"
+fi
+
+if [[ -n "$RESTORE_SHELL" ]]; then
+    if [[ "$UNINSTALL" -eq 0 ]]; then
+        die "--restore-shell can only be used with --uninstall"
+    fi
+    [[ "$RESTORE_SHELL" == /* ]] || die "--restore-shell requires an absolute path (e.g. /bin/bash)"
+    if [[ "$DRY_RUN" -eq 0 && ! -x "$RESTORE_SHELL" ]]; then
+        die "restore shell is not executable: ${RESTORE_SHELL}"
+    fi
 fi
 
 if [[ "$MODE" == "system" && "$IS_ROOT" -ne 1 && "$DRY_RUN" -ne 1 ]]; then
@@ -300,6 +329,26 @@ state_has_entry() {
     awk -F '\t' -v t="$rec_type" -v k="$rec_key" '
         $1 == t && $2 == k { found = 1; exit }
         END { exit !found }
+    ' "$STATE_FILE"
+}
+
+state_get_value() {
+    local rec_type="$1" rec_key="$2"
+    [[ -r "$STATE_FILE" ]] || return 1
+    awk -F '\t' -v t="$rec_type" -v k="$rec_key" '
+        $1 == t && $2 == k { print $3; found = 1; exit }
+        END { exit !found }
+    ' "$STATE_FILE"
+}
+
+state_iter_type() {
+    local rec_type="$1"
+    [[ -r "$STATE_FILE" ]] || return 0
+    awk -F '\t' -v t="$rec_type" '
+        $1 == t {
+            if (NF >= 3) printf "%s\t%s\n", $2, $3
+            else         printf "%s\n", $2
+        }
     ' "$STATE_FILE"
 }
 
@@ -1017,9 +1066,683 @@ configure_shells() {
     fi
 }
 
+strip_zshrc() {
+    local hook='[ -r "${XDG_CONFIG_HOME:-$HOME/.config}/onerose/zshrc" ] && source "${XDG_CONFIG_HOME:-$HOME/.config}/onerose/zshrc"'
+    awk -v hook="$hook" '
+        { lines[++n] = $0 }
+        END {
+            i = 1
+            m = 0
+            while (i <= n) {
+                if (lines[i] ~ /^# >>> (monorose|onerose) >>>$/) {
+                    name = lines[i]
+                    sub(/^# >>> /, "", name)
+                    sub(/ >>>$/, "", name)
+                    expected = hook
+                    gsub(/onerose/, name, expected)
+                    if (i + 2 > n || lines[i + 1] != expected || lines[i + 2] != "# <<< " name " <<<") {
+                        exit 1
+                    }
+                    next_i = i + 3
+                    if (m > 0 && out[m] ~ /^[[:space:]]*$/ && (next_i > n || lines[next_i] ~ /^[[:space:]]*$/)) {
+                        m--
+                    }
+                    i = next_i
+                    continue
+                }
+                if (lines[i] ~ /^# <<< (monorose|onerose) <<<$/) {
+                    exit 1
+                }
+                out[++m] = lines[i]
+                i++
+            }
+            for (k = 1; k <= m; k++) print out[k]
+        }
+    ' "$1"
+}
+
+strip_gitconfig() {
+    INCLUDE_PATH="$2" awk '
+        function expanded(path) {
+            if (substr(path, 1, 2) == "~/") return ENVIRON["HOME"] substr(path, 2)
+            return path
+        }
+        function extract_path(line,    p) {
+            p = line
+            sub(/^[[:space:]]*path[[:space:]]*=[[:space:]]*/, "", p)
+            sub(/[[:space:]]*$/, "", p)
+            return p
+        }
+        function is_our_path(p,    ep) {
+            ep = expanded(p)
+            return (ep == old || ep == current || p ~ /\/(mono|one)rose\/gitconfig$/)
+        }
+        BEGIN {
+            dest = ENVIRON["INCLUDE_PATH"]
+            current = expanded(dest)
+            old = current
+            sub(/\/onerose\/gitconfig$/, "/monorose/gitconfig", old)
+        }
+        { lines[++n] = $0 }
+        END {
+            i = 1
+            m = 0
+            while (i <= n) {
+                if (lines[i] ~ /^# >>> (monorose|onerose) >>>$/) {
+                    name = lines[i]
+                    sub(/^# >>> /, "", name)
+                    sub(/ >>>$/, "", name)
+                    if (i + 3 > n) exit 1
+                    if (tolower(lines[i + 1]) !~ /^[[:space:]]*\[include\][[:space:]]*$/) exit 1
+                    if (lines[i + 2] !~ /^[[:space:]]*path[[:space:]]*=/) exit 1
+                    if (!is_our_path(extract_path(lines[i + 2]))) exit 1
+                    if (lines[i + 3] != "# <<< " name " <<<") exit 1
+                    next_i = i + 4
+                    if (m > 0 && out[m] ~ /^[[:space:]]*$/ && (next_i > n || lines[next_i] ~ /^[[:space:]]*$/)) {
+                        m--
+                    }
+                    i = next_i
+                    continue
+                }
+                if (lines[i] ~ /^# <<< (monorose|onerose) <<<$/) {
+                    exit 1
+                }
+                if (tolower(lines[i]) ~ /^[[:space:]]*\[include\][[:space:]]*$/) {
+                    j = i + 1
+                    has_ours = 0
+                    has_other = 0
+                    while (j <= n && lines[j] !~ /^[[:space:]]*\[/ && lines[j] !~ /^# >>> (monorose|onerose) >>>$/ && lines[j] !~ /^# <<< (monorose|onerose) <<<$/) {
+                        if (lines[j] ~ /^[[:space:]]*path[[:space:]]*=/ && is_our_path(extract_path(lines[j]))) {
+                            has_ours = 1
+                        } else if (lines[j] !~ /^[[:space:]]*$/) {
+                            has_other = 1
+                        }
+                        j++
+                    }
+                    if (!has_ours) {
+                        for (k = i; k < j; k++) out[++m] = lines[k]
+                    } else if (!has_other) {
+                        if (m > 0 && out[m] ~ /^[[:space:]]*$/ && (j > n || lines[j] ~ /^[[:space:]]*$/)) {
+                            m--
+                        }
+                    } else {
+                        out[++m] = lines[i]
+                        for (k = i + 1; k < j; k++) {
+                            if (lines[k] ~ /^[[:space:]]*path[[:space:]]*=/ && is_our_path(extract_path(lines[k]))) {
+                                continue
+                            }
+                            out[++m] = lines[k]
+                        }
+                    }
+                    i = j
+                    continue
+                }
+                out[++m] = lines[i]
+                i++
+            }
+            for (k = 1; k <= m; k++) print out[k]
+        }
+    ' "$1"
+}
+
+apply_stripped_config() {
+    local target="$1" stripped_tmp="$2" remove_if_empty="$3"
+    [[ -f "$target" ]] || return 0
+    if files_equal "$target" "$stripped_tmp"; then
+        return 0
+    fi
+    if ! grep -q '[^[:space:]]' "$stripped_tmp" && [[ "$remove_if_empty" -eq 1 ]]; then
+        log "Removing empty ${target} (created by onerose)"
+        run_install rm -f "$target"
+    else
+        log "Removing onerose block from ${target}"
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+            printf '[dry-run] update %s\n' "$target"
+        else
+            run_install cp "$stripped_tmp" "$target"
+        fi
+    fi
+}
+
+has_legacy_backup() {
+    local target="$1" f=""
+    for f in "${target}".onerose.bak.*; do
+        if [[ -f "$f" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+earliest_legacy_backup() {
+    local target="$1" f=""
+    for f in "${target}".onerose.bak.*; do
+        if [[ -f "$f" ]]; then
+            printf '%s' "$f"
+            return 0
+        fi
+    done
+    return 1
+}
+
+remove_dir_if_empty() {
+    local dir="$1"
+    [[ -d "$dir" ]] || return 0
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        printf '[dry-run] rmdir %s (if empty)\n' "$dir"
+        return 0
+    fi
+    run_install rmdir "$dir" 2>/dev/null || true
+}
+
+remove_created_file_if_unchanged() {
+    local target="$1" recorded_sha="$2" quiet_if_modified="${3:-0}" cur_sha=""
+    if [[ "$MODE" == "system" && "$IS_ROOT" -ne 1 && "$DRY_RUN" -eq 0 ]]; then
+        if ! run_root test -e "$target" && ! run_root test -L "$target"; then
+            return 0
+        fi
+        if run_root test -L "$target" || ! run_root test -f "$target"; then
+            if [[ "$quiet_if_modified" -eq 0 ]]; then
+                warn "Preserving non-regular path: ${target}"
+            fi
+            return 0
+        fi
+        cur_sha="$(run_root sha256sum "$target" 2>/dev/null | awk '{print $1}' || true)"
+    else
+        if [[ ! -e "$target" && ! -L "$target" ]]; then
+            return 0
+        fi
+        if [[ -L "$target" || ! -f "$target" ]]; then
+            if [[ "$quiet_if_modified" -eq 0 ]]; then
+                warn "Preserving non-regular path: ${target}"
+            fi
+            return 0
+        fi
+        if [[ ! -r "$target" && "$DRY_RUN" -eq 1 ]]; then
+            printf '[dry-run] remove %s if unchanged\n' "$target"
+            return 0
+        fi
+        cur_sha="$(file_sha256 "$target" || true)"
+    fi
+    if [[ -n "$recorded_sha" && "$cur_sha" == "$recorded_sha" ]]; then
+        log "Removing unchanged file ${target}"
+        run_install rm -f "$target"
+    elif [[ "$quiet_if_modified" -eq 0 ]]; then
+        warn "Preserving modified file (changed since install): ${target}"
+    fi
+}
+
+restore_tracked_file() {
+    local target="$1" backup_name=""
+    if backup_name="$(state_get_value "file_orig" "$target" 2>/dev/null)"; then
+        if [[ -f "${BACKUP_DIR}/${backup_name}" ]]; then
+            log "Restoring original ${target}"
+            run_install cp -p "${BACKUP_DIR}/${backup_name}" "$target"
+        else
+            warn "Original backup missing for ${target} (${BACKUP_DIR}/${backup_name}); leaving file unchanged"
+        fi
+    elif state_has_entry "file_absent" "$target"; then
+        if [[ -f "$target" || -L "$target" ]]; then
+            log "Removing ${target} (absent before onerose install)"
+            run_install rm -f "$target"
+        fi
+    fi
+}
+
+restore_adduser_dshell() {
+    local old_dshell="$1"
+    [[ -f /etc/adduser.conf ]] || return 0
+    local cur_dshell=""
+    cur_dshell="$(read_adduser_dshell /etc/adduser.conf)"
+    case "$cur_dshell" in
+        */zsh) ;;
+        *) return 0 ;;
+    esac
+    if [[ "$old_dshell" == "__ABSENT__" ]]; then
+        awk '!/^[[:space:]]*DSHELL[[:space:]]*=/' /etc/adduser.conf > "$TMP_DIR/adduser.conf"
+    else
+        awk -v shell="$old_dshell" '
+            /^[[:space:]]*DSHELL[[:space:]]*=/ {
+                if (!found++) print "DSHELL=" shell
+                next
+            }
+            { print }
+        ' /etc/adduser.conf > "$TMP_DIR/adduser.conf"
+    fi
+    if ! files_equal /etc/adduser.conf "$TMP_DIR/adduser.conf"; then
+        log "Restoring DSHELL in /etc/adduser.conf (${old_dshell})"
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+            printf '[dry-run] update /etc/adduser.conf\n'
+        else
+            run_root cp "$TMP_DIR/adduser.conf" /etc/adduser.conf
+        fi
+    fi
+}
+
+remove_etc_shells_entry() {
+    local zsh_path="$1"
+    [[ -f /etc/shells ]] || return 0
+    grep -Fxq "$zsh_path" /etc/shells || return 0
+    if awk -F: -v sh="$zsh_path" '$7 == sh { found = 1; exit } END { exit !found }' /etc/passwd 2>/dev/null; then
+        warn "Keeping ${zsh_path} in /etc/shells because at least one account still uses it"
+        return 0
+    fi
+    awk -v sh="$zsh_path" '$0 != sh' /etc/shells > "$TMP_DIR/etc-shells"
+    if ! files_equal /etc/shells "$TMP_DIR/etc-shells"; then
+        log "Removing ${zsh_path} from /etc/shells"
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+            printf '[dry-run] update /etc/shells\n'
+        else
+            run_root cp "$TMP_DIR/etc-shells" /etc/shells
+        fi
+    fi
+}
+
+restore_system_shells_from_state() {
+    if [[ "$NO_CHSH" -eq 1 ]]; then
+        log "Skipping shell restoration (--no-chsh)"
+        return 0
+    fi
+    local PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/usr/local/sbin
+    local user="" old_shell="" cur_shell=""
+
+    while IFS=$'\t' read -r user old_shell; do
+        [[ -n "$user" && -n "$old_shell" ]] || continue
+        cur_shell="$(awk -F: -v u="$user" '$1 == u { print $7; exit }' /etc/passwd 2>/dev/null || true)"
+        [[ -n "$cur_shell" ]] || continue
+        if [[ "$cur_shell" != */zsh ]]; then
+            log "Leaving login shell for ${user} unchanged (${cur_shell})"
+            continue
+        fi
+        if [[ ! -x "$old_shell" ]]; then
+            warn "Previous shell ${old_shell} for ${user} is not executable; leaving ${cur_shell}"
+            continue
+        fi
+        log "Restoring login shell for ${user} to ${old_shell}"
+        run_root chsh -s "$old_shell" "$user" || warn "failed to restore shell for ${user}"
+    done < <(state_iter_type "user_shell")
+
+    local old_useradd="" cur_useradd=""
+    if old_useradd="$(state_get_value "useradd_shell" "default" 2>/dev/null)" && command -v useradd >/dev/null 2>&1; then
+        cur_useradd="$(useradd -D | sed -n 's/^SHELL=//p' | head -n 1 || true)"
+        if [[ "$cur_useradd" == */zsh ]]; then
+            if [[ -x "$old_useradd" ]]; then
+                log "Restoring useradd default shell to ${old_useradd}"
+                run_root useradd -D -s "$old_useradd"
+            else
+                warn "Previous useradd shell ${old_useradd} is not executable; leaving ${cur_useradd}"
+            fi
+        fi
+    fi
+
+    local old_dshell=""
+    if old_dshell="$(state_get_value "adduser_dshell" "default" 2>/dev/null)"; then
+        restore_adduser_dshell "$old_dshell"
+    fi
+
+    local added_shell=""
+    while IFS=$'\t' read -r added_shell _; do
+        [[ -n "$added_shell" ]] || continue
+        remove_etc_shells_entry "$added_shell"
+    done < <(state_iter_type "etc_shells_added")
+}
+
+restore_system_shells_fallback() {
+    local target_shell="$1"
+    if [[ "$NO_CHSH" -eq 1 ]]; then
+        log "Skipping shell restoration (--no-chsh)"
+        return 0
+    fi
+    local PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/usr/local/sbin
+    local uid_min=1000 uid_max=60000 key="" value="" user="" uid="" home="" shell=""
+    if [[ -r /etc/login.defs ]]; then
+        while read -r key value _; do
+            case "$key" in
+                UID_MIN) uid_min="$value" ;;
+                UID_MAX) uid_max="$value" ;;
+            esac
+        done < /etc/login.defs
+    fi
+
+    while IFS=: read -r user _ uid _ _ home shell; do
+        if [[ "$user" != root && ( "$uid" -lt "$uid_min" || "$uid" -gt "$uid_max" ) ]]; then
+            continue
+        fi
+        if [[ "$shell" == */zsh ]]; then
+            log "Restoring login shell for ${user} to ${target_shell}"
+            run_root chsh -s "$target_shell" "$user" || warn "failed to restore shell for ${user}"
+        fi
+    done < /etc/passwd
+
+    if command -v useradd >/dev/null 2>&1; then
+        local cur_useradd=""
+        cur_useradd="$(useradd -D | sed -n 's/^SHELL=//p' | head -n 1 || true)"
+        if [[ "$cur_useradd" == */zsh ]]; then
+            log "Restoring useradd default shell to ${target_shell}"
+            run_root useradd -D -s "$target_shell"
+        fi
+    fi
+
+    restore_adduser_dshell "$target_shell"
+}
+
+cleanup_fallback_starter_zshrcs() {
+    local starter_sha=""
+    starter_sha="$(string_sha256 "${STARTER_ZSHRC_LINE}"$'\n' || true)"
+    [[ -n "$starter_sha" ]] || return 0
+
+    if [[ -f /etc/skel/.zshrc ]]; then
+        remove_created_file_if_unchanged /etc/skel/.zshrc "$starter_sha" 1
+    fi
+
+    local uid_min=1000 uid_max=60000 key="" value="" user="" uid="" home=""
+    if [[ -r /etc/login.defs ]]; then
+        while read -r key value _; do
+            case "$key" in
+                UID_MIN) uid_min="$value" ;;
+                UID_MAX) uid_max="$value" ;;
+            esac
+        done < /etc/login.defs
+    fi
+
+    while IFS=: read -r user _ uid _ _ home _; do
+        if [[ "$user" != root && ( "$uid" -lt "$uid_min" || "$uid" -gt "$uid_max" ) ]]; then
+            continue
+        fi
+        [[ "$home" == /* && "$home" != / && -d "$home" ]] || continue
+        remove_created_file_if_unchanged "${home}/.zshrc" "$starter_sha" 1
+    done < /etc/passwd
+}
+
+purge_installed_bins_from_state() {
+    local bin_path=""
+    while IFS=$'\t' read -r bin_path _; do
+        [[ -n "$bin_path" ]] || continue
+        if [[ -f "$bin_path" || -L "$bin_path" ]]; then
+            log "Removing downloaded binary ${bin_path} (--purge)"
+            run_install rm -f "$bin_path"
+        fi
+    done < <(state_iter_type "installed_bin")
+}
+
+uninstall_user() {
+    local config="${XDG_CONFIG_HOME:-$HOME/.config}"
+    local conf_dir="${config}/onerose"
+    local bin_dir="${HOME}/.local/bin"
+    local include_path="${conf_dir}/gitconfig"
+    if [[ -z "${XDG_CONFIG_HOME:-}" ]]; then
+        # shellcheck disable=SC2088
+        include_path="~/.config/onerose/gitconfig"
+    fi
+    local has_state=0
+    [[ -r "$STATE_FILE" ]] && has_state=1
+
+    if [[ "$has_state" -eq 1 ]]; then
+        log "Uninstalling user-level onerose using state manifest ${STATE_FILE}..."
+    else
+        log "No state manifest found at ${STATE_FILE}; running fallback user uninstall..."
+    fi
+
+    if [[ -f "$HOME/.zshrc" ]]; then
+        if strip_zshrc "$HOME/.zshrc" > "$TMP_DIR/zshrc.stripped"; then
+            local rm_zshrc=0
+            if [[ "$has_state" -eq 1 ]]; then
+                state_has_entry "file_absent" "$HOME/.zshrc" && rm_zshrc=1
+            elif ! has_legacy_backup "$HOME/.zshrc"; then
+                rm_zshrc=1
+            fi
+            apply_stripped_config "$HOME/.zshrc" "$TMP_DIR/zshrc.stripped" "$rm_zshrc"
+        else
+            warn "Edited or incomplete theme block in ${HOME}/.zshrc; leaving it unchanged"
+        fi
+    fi
+
+    if [[ -f "$HOME/.gitconfig" ]]; then
+        if strip_gitconfig "$HOME/.gitconfig" "$include_path" > "$TMP_DIR/gitconfig.stripped"; then
+            local rm_gitconfig=0
+            if [[ "$has_state" -eq 1 ]]; then
+                state_has_entry "file_absent" "$HOME/.gitconfig" && rm_gitconfig=1
+            elif ! has_legacy_backup "$HOME/.gitconfig"; then
+                rm_gitconfig=1
+            fi
+            apply_stripped_config "$HOME/.gitconfig" "$TMP_DIR/gitconfig.stripped" "$rm_gitconfig"
+        else
+            warn "Edited or incomplete theme block in ${HOME}/.gitconfig; leaving it unchanged"
+        fi
+    fi
+
+    if [[ "$has_state" -eq 1 ]]; then
+        local created_path="" created_sha=""
+        while IFS=$'\t' read -r created_path created_sha; do
+            [[ -n "$created_path" ]] || continue
+            remove_created_file_if_unchanged "$created_path" "$created_sha"
+        done < <(state_iter_type "created_file")
+
+        local sym_path="" sym_target=""
+        while IFS=$'\t' read -r sym_path sym_target; do
+            [[ -n "$sym_path" ]] || continue
+            if [[ -L "$sym_path" && "$(readlink "$sym_path" 2>/dev/null || true)" == "$sym_target" ]]; then
+                log "Removing compatibility symlink ${sym_path}"
+                run_cmd rm -f "$sym_path"
+                restore_tracked_file "$sym_path"
+            fi
+        done < <(state_iter_type "created_symlink")
+    else
+        local old_banner="${bin_dir}/monorose-banner"
+        if [[ -L "$old_banner" && "$(readlink "$old_banner" 2>/dev/null || true)" == "onerose-banner" ]]; then
+            log "Removing compatibility symlink ${old_banner}"
+            run_cmd rm -f "$old_banner"
+            local bak=""
+            if bak="$(earliest_legacy_backup "$old_banner")"; then
+                log "Restoring ${old_banner} from ${bak}"
+                run_cmd cp -p "$bak" "$old_banner"
+            fi
+        fi
+        if [[ -f "${HOME}/.hushlogin" ]]; then
+            log "Leaving ${HOME}/.hushlogin untouched (no state manifest to confirm ownership)"
+        fi
+    fi
+
+    if [[ -f "${bin_dir}/onerose-banner" || -L "${bin_dir}/onerose-banner" ]]; then
+        log "Removing ${bin_dir}/onerose-banner"
+        run_cmd rm -f "${bin_dir}/onerose-banner"
+    fi
+
+    local cfg_file=""
+    for cfg_file in zshrc starship.toml gitconfig; do
+        if [[ -f "${conf_dir}/${cfg_file}" ]]; then
+            log "Removing ${conf_dir}/${cfg_file}"
+            run_cmd rm -f "${conf_dir}/${cfg_file}"
+        fi
+    done
+
+    if [[ "$PURGE" -eq 1 ]]; then
+        if [[ -f "${conf_dir}/mark" ]]; then
+            log "Removing ${conf_dir}/mark (--purge)"
+            run_cmd rm -f "${conf_dir}/mark"
+        fi
+        if [[ "$has_state" -eq 1 ]]; then
+            purge_installed_bins_from_state
+        fi
+    elif [[ -f "${conf_dir}/mark" ]]; then
+        log "Preserving ${conf_dir}/mark (pass --purge to remove it)"
+    fi
+    remove_dir_if_empty "$conf_dir"
+
+    if [[ "$NO_CHSH" -eq 0 && "$OS_UNAME" == "Linux" ]]; then
+        local me="" cur_sh="" target_sh=""
+        me="$(id -un)"
+        cur_sh="$(getent passwd "$me" 2>/dev/null | cut -d: -f7 || echo "${SHELL:-}")"
+        if [[ "$has_state" -eq 1 ]]; then
+            if [[ -n "$RESTORE_SHELL" ]]; then
+                log "Using recorded shell from ${STATE_FILE} (ignoring --restore-shell)"
+            fi
+            target_sh="$(state_get_value "user_shell" "$me" 2>/dev/null || true)"
+        elif [[ -n "$RESTORE_SHELL" ]]; then
+            target_sh="$RESTORE_SHELL"
+        elif [[ "$cur_sh" == */zsh ]]; then
+            log "No state manifest found; login shell left as ${cur_sh}. Pass --restore-shell /bin/bash to switch it back."
+        fi
+        if [[ -n "$target_sh" && "$cur_sh" == */zsh && "$cur_sh" != "$target_sh" ]]; then
+            if [[ ! -x "$target_sh" && "$DRY_RUN" -eq 0 ]]; then
+                warn "Target shell ${target_sh} is not executable; leaving ${cur_sh}"
+            elif [[ -t 0 ]]; then
+                log "Restoring login shell to ${target_sh}"
+                run_cmd chsh -s "$target_sh" || warn "run 'chsh -s ${target_sh}' manually to restore your login shell"
+            else
+                log "To restore your login shell, run: chsh -s ${target_sh}"
+            fi
+        fi
+    fi
+
+    if [[ "$has_state" -eq 1 ]]; then
+        log "Removing state directory ${STATE_DIR}"
+        run_cmd rm -rf "$STATE_DIR"
+    fi
+}
+
+uninstall_system() {
+    local etc_zshrc="/etc/zsh/zshrc"
+    local etc_starship="/etc/starship.toml"
+    local etc_onerose_dir="/etc/onerose"
+    local etc_gitconfig="/etc/gitconfig"
+    local include_path="${etc_onerose_dir}/gitconfig"
+    local has_state=0
+    [[ -r "$STATE_FILE" ]] && has_state=1
+
+    if [[ "$has_state" -eq 1 ]]; then
+        log "Uninstalling system-wide onerose using state manifest ${STATE_FILE}..."
+    else
+        log "No state manifest found at ${STATE_FILE}; running fallback system uninstall..."
+    fi
+
+    if [[ "$has_state" -eq 1 ]]; then
+        restore_tracked_file "$etc_zshrc"
+        restore_tracked_file "$etc_starship"
+    else
+        local bak=""
+        if [[ -f "$etc_zshrc" ]] && grep -Fq '# Cross-platform Zsh configuration for ' "$etc_zshrc"; then
+            if bak="$(earliest_legacy_backup "$etc_zshrc")"; then
+                log "Restoring ${etc_zshrc} from ${bak}"
+                run_root cp -p "$bak" "$etc_zshrc"
+            else
+                warn "No backup found for ${etc_zshrc}; removing onerose config"
+                run_root rm -f "$etc_zshrc"
+            fi
+        fi
+
+        if [[ -f "$etc_starship" ]] && grep -Fq 'Warm monochrome + pastel rose' "$etc_starship"; then
+            if bak="$(earliest_legacy_backup "$etc_starship")"; then
+                log "Restoring ${etc_starship} from ${bak}"
+                run_root cp -p "$bak" "$etc_starship"
+            else
+                log "Removing ${etc_starship}"
+                run_root rm -f "$etc_starship"
+            fi
+        fi
+    fi
+
+    if [[ -f "$etc_gitconfig" ]]; then
+        if strip_gitconfig "$etc_gitconfig" "$include_path" > "$TMP_DIR/gitconfig.stripped"; then
+            local rm_etc_git=0
+            if [[ "$has_state" -eq 1 ]]; then
+                state_has_entry "file_absent" "$etc_gitconfig" && rm_etc_git=1
+            elif ! has_legacy_backup "$etc_gitconfig"; then
+                rm_etc_git=1
+            fi
+            apply_stripped_config "$etc_gitconfig" "$TMP_DIR/gitconfig.stripped" "$rm_etc_git"
+        else
+            warn "Edited or incomplete theme block in ${etc_gitconfig}; leaving it unchanged"
+        fi
+    fi
+
+    if [[ -f "${etc_onerose_dir}/gitconfig" ]]; then
+        log "Removing ${etc_onerose_dir}/gitconfig"
+        run_root rm -f "${etc_onerose_dir}/gitconfig"
+    fi
+    remove_dir_if_empty "$etc_onerose_dir"
+
+    if [[ -f /usr/local/bin/onerose-banner || -L /usr/local/bin/onerose-banner ]]; then
+        log "Removing /usr/local/bin/onerose-banner"
+        run_root rm -f /usr/local/bin/onerose-banner
+    fi
+
+    if [[ "$has_state" -eq 1 ]]; then
+        local sym_path="" sym_target=""
+        while IFS=$'\t' read -r sym_path sym_target; do
+            [[ -n "$sym_path" ]] || continue
+            if [[ -L "$sym_path" && "$(readlink "$sym_path" 2>/dev/null || true)" == "$sym_target" ]]; then
+                log "Removing compatibility symlink ${sym_path}"
+                run_root rm -f "$sym_path"
+                restore_tracked_file "$sym_path"
+            fi
+        done < <(state_iter_type "created_symlink")
+
+        local created_path="" created_sha=""
+        while IFS=$'\t' read -r created_path created_sha; do
+            [[ -n "$created_path" ]] || continue
+            remove_created_file_if_unchanged "$created_path" "$created_sha"
+        done < <(state_iter_type "created_file")
+
+        if [[ -n "$RESTORE_SHELL" ]]; then
+            log "Using recorded shells from ${STATE_FILE} (ignoring --restore-shell)"
+        fi
+        restore_system_shells_from_state
+    else
+        local old_banner="/usr/local/bin/monorose-banner"
+        if [[ -L "$old_banner" && "$(readlink "$old_banner" 2>/dev/null || true)" == "onerose-banner" ]]; then
+            log "Removing compatibility symlink ${old_banner}"
+            run_root rm -f "$old_banner"
+            local bbak=""
+            if bbak="$(earliest_legacy_backup "$old_banner")"; then
+                log "Restoring ${old_banner} from ${bbak}"
+                run_root cp -p "$bbak" "$old_banner"
+            fi
+        fi
+
+        cleanup_fallback_starter_zshrcs
+        log "Leaving .hushlogin files untouched (no state manifest to confirm ownership)"
+
+        if [[ -n "$RESTORE_SHELL" ]]; then
+            restore_system_shells_fallback "$RESTORE_SHELL"
+        else
+            log "No state manifest found; login shells were left unchanged. Pass --restore-shell /bin/bash to switch Zsh accounts and defaults back."
+        fi
+    fi
+
+    if [[ "$PURGE" -eq 1 ]]; then
+        if [[ -f /etc/onerose-mark ]]; then
+            log "Removing /etc/onerose-mark (--purge)"
+            run_root rm -f /etc/onerose-mark
+        fi
+        if [[ "$has_state" -eq 1 ]]; then
+            purge_installed_bins_from_state
+        else
+            log "No state manifest found; skipping downloaded binary removal in /usr/local/bin"
+        fi
+    elif [[ -f /etc/onerose-mark ]]; then
+        log "Preserving /etc/onerose-mark (pass --purge to remove it)"
+    fi
+
+    if [[ "$has_state" -eq 1 ]]; then
+        log "Removing state directory ${STATE_DIR}"
+        run_root rm -rf "$STATE_DIR"
+    fi
+}
+
 main() {
     log "Detected OS: ${OS_UNAME}, install mode: ${MODE}"
     init_state_paths
+    if [[ "$UNINSTALL" -eq 1 ]]; then
+        [[ -n "$TMP_DIR" ]] || TMP_DIR="$(mktemp -d)"
+        if [[ "$MODE" == "system" ]]; then
+            uninstall_system
+        else
+            uninstall_user
+        fi
+        log "Uninstall complete. Start a new login session to apply shell changes."
+        return 0
+    fi
     resolve_source_dir
     if [[ "$DRY_RUN" -eq 0 && ! -f "$SOURCE_DIR/config/bin/onerose-banner" ]]; then
         die "Expected onerose sources; check --source or ONEROSE_REF"
